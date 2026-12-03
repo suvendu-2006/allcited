@@ -68,6 +68,11 @@ export function HeroCubesCanvas() {
     const strokeCanvas = document.createElement("canvas");
     const strokeCtx = strokeCanvas.getContext("2d");
 
+    const lightBgGradient = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    lightBgGradient.addColorStop(0, "#FAFBFB");
+    lightBgGradient.addColorStop(0.5, "#F5F5F0");
+    lightBgGradient.addColorStop(1, "#ECECE6");
+
     let width = 0;
     let height = 0;
     let dpr = 1;
@@ -192,7 +197,18 @@ export function HeroCubesCanvas() {
 
     const render = (dt = 0) => {
       if (width <= 0 || height <= 0) return;
-      ctx.clearRect(0, 0, width, height);
+      if (!isDark) {
+        // Paint Light Mode studio radial background directly onto the canvas so
+        // semi-transparent cube faces never composite over a stale dark backdrop.
+        ctx.save();
+        ctx.translate(0.5 * width, 0.38 * height);
+        ctx.scale(0.95 * width, 0.8 * height);
+        ctx.fillStyle = lightBgGradient;
+        ctx.fillRect(-1, -1, 2, 2);
+        ctx.restore();
+      } else {
+        ctx.clearRect(0, 0, width, height);
+      }
 
       if (!hasMouse) {
         curX = 0.5 * width;

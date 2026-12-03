@@ -38,6 +38,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     } else {
       document.documentElement.classList.remove("dark");
     }
+    document.documentElement.style.colorScheme = initial;
     setMounted(true);
   }, []);
 
@@ -50,6 +51,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     } else {
       document.documentElement.classList.remove("dark");
     }
+    document.documentElement.style.colorScheme = nextTheme;
+    // Force Safari/WebKit to synchronously invalidate and repaint CSS variables & backdrop-filter layers
+    void document.documentElement.offsetHeight;
   }, []);
 
   const setTheme = useCallback((nextTheme: Theme) => {

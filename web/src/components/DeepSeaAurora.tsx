@@ -3,6 +3,7 @@
 import React from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import { HeroCubesCanvas } from "./HeroCubesCanvas";
+import { useTheme } from "@/lib/theme";
 
 /**
  * Screenpipe Authentic Isometric Hero Background
@@ -12,6 +13,8 @@ import { HeroCubesCanvas } from "./HeroCubesCanvas";
  */
 export function EmberAurora() {
   const shouldReduceMotion = useReducedMotion();
+  const { theme } = useTheme();
+  const isDark = theme === "dark";
 
   return (
     <div
@@ -20,7 +23,9 @@ export function EmberAurora() {
     >
       {/* Light Mode Studio Base Canvas */}
       <div
-        className="absolute inset-0 transition-colors duration-500 bg-[#F6F6F2] dark:hidden"
+        className={`absolute inset-0 transition-opacity duration-300 bg-[#F6F6F2] ${
+          isDark ? "opacity-0" : "opacity-100"
+        }`}
         style={{
           background:
             "radial-gradient(ellipse 95% 80% at 50% 38%, #FAFBFB 0%, #F5F5F0 50%, #ECECE6 100%)",
@@ -29,7 +34,9 @@ export function EmberAurora() {
 
       {/* Dark Mode Warm-Ink Base Canvas (#0D0C0B) */}
       <div
-        className="hidden dark:block absolute inset-0 transition-colors duration-500 bg-[#0D0C0B]"
+        className={`absolute inset-0 transition-opacity duration-300 bg-[#0D0C0B] ${
+          isDark ? "opacity-100" : "opacity-0"
+        }`}
         style={{
           background:
             "radial-gradient(ellipse 95% 80% at 50% 38%, #141312 0%, #0D0C0B 50%, #080807 100%)",
@@ -40,7 +47,11 @@ export function EmberAurora() {
       <HeroCubesCanvas />
 
       {/* Dark Mode ONLY: Ambient Drifting Ember Glows */}
-      <div className="hidden dark:block absolute inset-0 pointer-events-none">
+      <div
+        className={`absolute inset-0 pointer-events-none transition-opacity duration-300 ${
+          isDark ? "opacity-100" : "opacity-0"
+        }`}
+      >
         <motion.div
           animate={
             shouldReduceMotion
