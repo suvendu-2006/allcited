@@ -23,11 +23,57 @@ const FREE_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB strict limit for sta
 const PRO_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB limit for Pro tier
 const ALLOWED_EXTENSIONS = [".pdf", ".md", ".txt", ".docx", ".pptx", ".xlsx", ".xlsm", ".html", ".htm"];
 
-const PROGRESS_STEPS = [
+const PROCESSING_STEPS = [
+  "Reading document…",
   "Cutting into chunks…",
-  "Mapping cross-references…",
-  "Teaching the index…",
+  "Building citation index…",
 ];
+const UPLOAD_TIMEOUT_MS = 240000;
+const URL_TIMEOUT_MS = 90000;
+const UPLOAD_TIMEOUT_ERROR_MSG =
+  "Upload timed out after 4 minutes waiting for the citation engine. Please check your connection and try again.";
+const NETWORK_ERROR_MSG =
+  "Could not reach the citation engine. If the cloud backend was sleeping, please wait a few seconds and try again.";
+
+interface IngestErrorDetail {
+  error?: {
+    code?: string;
+    message?: string;
+  };
+}
+
+interface IngestErrorResponse {
+  detail?: IngestErrorDetail;
+  error?: {
+    code?: string;
+    message?: string;
+  };
+}
+
+interface IngestSuccessResponse {
+  session_id: string;
+  filename?: string;
+  chunk_count?: number;
+  page_count?: number;
+  title?: string;
+}
+
+class RetryableNetworkError extends Error {
+  constructor() {
+    super(NETWORK_ERROR_MSG);
+    this.name = "RetryableNetworkError";
+  }
+}
+
+const parseJsonSafely = <T,>(text: string): T | null => {
+  if (!text || !text.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+};
 
 export function Upload({
   apiUrl = getApiUrl(),
@@ -39,7 +85,7 @@ export function Upload({
   const shouldReduceMotion = useReducedMotion();
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [progressStepIdx, setProgressStepIdx] = useState(0);
+  const [statusLabel, setStatusLabel] = useState("Uploading document…");
   const [progressPercent, setProgressPercent] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successInfo, setSuccessInfo] = useState<{ count: number; filename: string } | null>(null);
@@ -61,22 +107,6 @@ export function Upload({
       abortControllerRef.current?.abort();
     };
   }, []);
-
-  // Rotating progress step simulation during upload
-  useEffect(() => {
-    let interval: NodeJS.Timeout;
-    if (isUploading) {
-      setProgressPercent(15);
-      interval = setInterval(() => {
-        setProgressStepIdx((prev) => (prev + 1) % PROGRESS_STEPS.length);
-        setProgressPercent((prev) => Math.min(prev + 25, 90));
-      }, 700);
-    } else {
-      setProgressPercent(0);
-      setProgressStepIdx(0);
-    }
-    return () => clearInterval(interval);
-  }, [isUploading]);
 
   // Rolling count-up animation on success
   useEffect(() => {
@@ -200,7 +230,196 @@ export function Upload({
     throw lastNetworkErr || new Error("Failed to connect to the backend server.");
   };
 
+  const uploadWithRetry = async (
+    endpoint: string,
+    formData: FormData,
+    token: string | null,
+    timeoutMs: number
+  ): Promise<{ status: number; responseText: string }> => {
+    let lastNetworkErr: unknown = null;
+
+    // Retry loop to handle Hugging Face Spaces cold start / container spin-up
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (userCancelledRef.current || !isMountedRef.current) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      if (isMountedRef.current) {
+        setProgressPercent(5);
+        setStatusLabel("Uploading document…");
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      let processingInterval: ReturnType<typeof setInterval> | null = null;
+      const clearProcessingInterval = () => {
+        if (processingInterval !== null) {
+          clearInterval(processingInterval);
+          processingInterval = null;
+        }
+      };
+
+      let res: { status: number; responseText: string };
+      try {
+        res = await new Promise<{ status: number; responseText: string }>(
+          (resolve, reject) => {
+            if (
+              controller.signal.aborted ||
+              userCancelledRef.current ||
+              !isMountedRef.current
+            ) {
+              reject(new DOMException("Aborted", "AbortError"));
+              return;
+            }
+
+            const xhr = new XMLHttpRequest();
+            let settled = false;
+
+            const cleanup = () => {
+              clearProcessingInterval();
+              controller.signal.removeEventListener("abort", onAbort);
+            };
+
+            const onAbort = () => {
+              clearProcessingInterval();
+              xhr.abort();
+            };
+
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+
+            xhr.open("POST", endpoint, true);
+            xhr.timeout = timeoutMs;
+            if (token) {
+              xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+            }
+
+            if (xhr.upload) {
+              xhr.upload.onprogress = (e: ProgressEvent) => {
+                if (settled || !isMountedRef.current || userCancelledRef.current) {
+                  return;
+                }
+                if (e.lengthComputable && e.total > 0) {
+                  const ratio = Math.min(Math.max(e.loaded / e.total, 0), 1);
+                  setProgressPercent(Math.round(5 + ratio * 70));
+                  setStatusLabel("Uploading document…");
+                }
+              };
+
+              xhr.upload.onload = () => {
+                if (settled || !isMountedRef.current || userCancelledRef.current) {
+                  return;
+                }
+                clearProcessingInterval();
+                setProgressPercent(80);
+                let stepIdx = 0;
+                setStatusLabel(PROCESSING_STEPS[stepIdx]);
+                const processingStart = Date.now();
+                let elapsedMs = 0;
+
+                processingInterval = setInterval(() => {
+                  if (settled || !isMountedRef.current || userCancelledRef.current) {
+                    clearProcessingInterval();
+                    return;
+                  }
+                  elapsedMs += 2000;
+                  setProgressPercent((prev) => Math.min(prev + 2, 95));
+                  if (elapsedMs >= 20000 || Date.now() - processingStart >= 20000) {
+                    setStatusLabel("Still processing larger or scanned pages…");
+                  } else {
+                    stepIdx = (stepIdx + 1) % PROCESSING_STEPS.length;
+                    setStatusLabel(PROCESSING_STEPS[stepIdx]);
+                  }
+                }, 2000);
+              };
+            }
+
+            xhr.onload = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              if (xhr.status === 0) {
+                if (
+                  userCancelledRef.current ||
+                  !isMountedRef.current ||
+                  controller.signal.aborted
+                ) {
+                  reject(new DOMException("Aborted", "AbortError"));
+                } else {
+                  reject(new RetryableNetworkError());
+                }
+                return;
+              }
+              resolve({
+                status: xhr.status,
+                responseText: xhr.responseText ?? "",
+              });
+            };
+
+            xhr.onerror = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              if (
+                userCancelledRef.current ||
+                !isMountedRef.current ||
+                controller.signal.aborted
+              ) {
+                reject(new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              reject(new RetryableNetworkError());
+            };
+
+            xhr.onabort = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+
+            xhr.ontimeout = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(new Error(UPLOAD_TIMEOUT_ERROR_MSG));
+            };
+
+            xhr.send(formData);
+          }
+        );
+      } catch (err) {
+        if (userCancelledRef.current || !isMountedRef.current || isAbortError(err)) {
+          throw err;
+        }
+        if (err instanceof RetryableNetworkError) {
+          lastNetworkErr = err;
+          if (attempt < 2) {
+            await waitWithAbort(2500, controller.signal);
+            continue;
+          }
+          throw lastNetworkErr;
+        }
+        throw err;
+      } finally {
+        clearProcessingInterval();
+      }
+
+      // If server responded with 502/503/504 (starting up), retry after short delay
+      if ([502, 503, 504].includes(res.status) && attempt < 2) {
+        await waitWithAbort(2500, controller.signal);
+        continue;
+      }
+      return res;
+    }
+
+    throw lastNetworkErr || new Error("Failed to connect to the backend server.");
+  };
+
   const validateFile = (file: File): string | null => {
+    if (!file) {
+      return "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.";
+    }
     const maxAllowed = isPro ? PRO_MAX_FILE_SIZE_BYTES : FREE_MAX_FILE_SIZE_BYTES;
     if (file.size > maxAllowed) {
       return "That's a big one. Free takes up to 10 MB — Pro takes 100.";
@@ -215,7 +434,7 @@ export function Upload({
   };
 
   const handleFile = async (file: File) => {
-    if (isUploading) return;
+    if (isUploading || isSubmittingUrl) return;
     setErrorMessage(null);
     setSuccessInfo(null);
 
@@ -229,35 +448,24 @@ export function Upload({
     }
 
     userCancelledRef.current = false;
+    setProgressPercent(5);
+    setStatusLabel("Uploading document…");
     setIsUploading(true);
 
     try {
       const token = await getOptionalAuthToken();
-      if (userCancelledRef.current) {
+      if (userCancelledRef.current || !isMountedRef.current) {
         return;
       }
 
       const formData = new FormData();
       formData.append("file", file);
 
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
-      }
-
       const endpoint = `${apiUrl.replace(/\/$/, "")}/v1/ingest`;
-      const res = await fetchWithRetry(
-        endpoint,
-        {
-          method: "POST",
-          headers,
-          body: formData,
-        },
-        60000
-      );
+      const res = await uploadWithRetry(endpoint, formData, token, UPLOAD_TIMEOUT_MS);
 
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => null);
+      if (res.status < 200 || res.status >= 300) {
+        const errJson = parseJsonSafely<IngestErrorResponse>(res.responseText);
         const code = errJson?.detail?.error?.code || errJson?.error?.code;
         const msg = errJson?.detail?.error?.message || errJson?.error?.message;
         if (code === "plan_limit_reached" || code === "doc_too_large" || res.status === 413 || res.status === 402) {
@@ -272,7 +480,10 @@ export function Upload({
         throw new Error(msg || "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.");
       }
 
-      const data = await res.json();
+      const data = parseJsonSafely<IngestSuccessResponse>(res.responseText);
+      if (!data) {
+        throw new Error("Received an invalid response from the citation engine. Please try again.");
+      }
       if (userCancelledRef.current || !isMountedRef.current) {
         return;
       }
@@ -281,6 +492,7 @@ export function Upload({
       const filename = data.filename || file.name;
       const sessionId = data.session_id;
 
+      setProgressPercent(100);
       setSuccessInfo({ count: chunkCount, filename });
 
       onUploadSuccess({
@@ -294,14 +506,12 @@ export function Upload({
         return;
       }
       if (isAbortError(err)) {
-        setErrorMessage(
-          "Upload timed out waiting for the citation engine. Please check your connection and try again."
-        );
+        setErrorMessage("Upload was cancelled. Please try again.");
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "Load failed" || msg === "Failed to fetch" || msg.toLowerCase().includes("networkerror")) {
-        setErrorMessage("Could not reach the citation engine. If the cloud backend was sleeping, please wait a few seconds and try again.");
+        setErrorMessage(NETWORK_ERROR_MSG);
       } else {
         setErrorMessage(msg);
       }
@@ -309,6 +519,8 @@ export function Upload({
       abortControllerRef.current = null;
       if (isMountedRef.current) {
         setIsUploading(false);
+        setProgressPercent(0);
+        setStatusLabel("Uploading document…");
       }
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
@@ -318,7 +530,7 @@ export function Upload({
 
   const handleUrlSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmittingUrl || !urlInput.trim()) return;
+    if (isUploading || isSubmittingUrl || !urlInput.trim()) return;
 
     setErrorMessage(null);
     setSuccessInfo(null);
@@ -327,7 +539,7 @@ export function Upload({
 
     try {
       const token = await getOptionalAuthToken();
-      if (userCancelledRef.current) {
+      if (userCancelledRef.current || !isMountedRef.current) {
         return;
       }
 
@@ -344,7 +556,7 @@ export function Upload({
           headers,
           body: JSON.stringify({ url: urlInput.trim() }),
         },
-        45000
+        URL_TIMEOUT_MS
       );
 
       if (!res.ok) {
@@ -455,11 +667,12 @@ export function Upload({
         </span>
         <button
           type="button"
+          disabled={isUploading || isSubmittingUrl}
           onClick={() => {
             setIsUrlMode(!isUrlMode);
             setErrorMessage(null);
           }}
-          className="text-xs text-accent-primary hover:underline font-medium inline-flex items-center gap-1 transition-all duration-150 hover:translate-x-0.5 active:scale-95"
+          className="text-xs text-accent-primary hover:underline font-medium inline-flex items-center gap-1 transition-all duration-150 hover:translate-x-0.5 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {isUrlMode ? "Upload file instead" : "Paste a URL instead"}
         </button>
@@ -547,9 +760,9 @@ export function Upload({
                     style={{ width: `${progressPercent}%` }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11px] font-mono text-gray-warm">
-                  <span>{PROGRESS_STEPS[progressStepIdx]}</span>
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-gray-warm">
+                  <span className="text-left">{statusLabel}</span>
+                  <div className="flex items-center gap-2 shrink-0">
                     <span className="text-ink-ghost">{progressPercent}%</span>
                     <button
                       type="button"
