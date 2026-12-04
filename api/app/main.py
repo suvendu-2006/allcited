@@ -36,6 +36,7 @@ from app.payments import (
 )
 from app.pipeline.answer import stream_answer_pipeline
 from app.pipeline.embed import get_embedding_manager
+from app.pipeline.parsers.ocr import get_ocr_diagnostic
 from app.pipeline.rerank import get_reranker
 from app.plans import (
     FREE_FILE_SIZE_LIMIT_BYTES,
@@ -371,6 +372,7 @@ async def readyz():
             "embedding": "ready",
             "reranker": "ready",
             "ocr": "ready",
+            "ocr_detail": get_ocr_diagnostic(),
         },
     }
 

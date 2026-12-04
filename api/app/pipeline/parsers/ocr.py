@@ -7,6 +7,7 @@ import importlib.util
 import logging
 import os
 import re
+import shutil
 import threading
 from io import BytesIO
 from typing import Any, Dict, List, Optional
@@ -16,6 +17,9 @@ import pymupdf as fitz
 from PIL import Image
 
 from app.config import get_settings
+
+# Limit OpenMP threads inside Tesseract subprocesses without mutating os.environ in worker threads
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +89,37 @@ def get_easyocr_reader(langs: Optional[List[str]] = None) -> Any:
             _EASYOCR_INIT_COUNT,
             target_langs,
         )
-        reader = easyocr.Reader(target_langs, gpu=False)
+        reader_kwargs: Dict[str, Any] = {"gpu": False}
+        if not os.environ.get("EASYOCR_MODULE_PATH") and not os.access(
+            os.path.expanduser("~"), os.W_OK
+        ):
+            os.makedirs("/tmp/.EasyOCR", exist_ok=True)
+            reader_kwargs["model_storage_directory"] = "/tmp/.EasyOCR"
+        reader = easyocr.Reader(target_langs, **reader_kwargs)
         _EASYOCR_READERS[key] = reader
         _EASYOCR_SINGLETON = reader
         _EASYOCR_SINGLETON_KEY = key
         return reader
+
+
+def get_ocr_diagnostic() -> str:
+    """Return a concise diagnostic summary of available OCR binaries/languages without raising."""
+    parts: List[str] = []
+    tess_bin = shutil.which("tesseract")
+    if tess_bin:
+        try:
+            import pytesseract
+
+            langs = pytesseract.get_languages(config="")
+            parts.append(f"tesseract={tess_bin} langs={','.join(langs)}")
+        except Exception as e:
+            parts.append(f"tesseract={tess_bin} langs_error={e}")
+    else:
+        parts.append("tesseract=missing")
+
+    has_easyocr = importlib.util.find_spec("easyocr") is not None
+    parts.append(f"easyocr={'installed' if has_easyocr else 'missing'}")
+    return "; ".join(parts)
 
 
 def _resolve_ocr_config(
@@ -160,8 +190,7 @@ def run_ocr_on_png_bytes(
     try:
         import pytesseract
 
-        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-        return pytesseract.image_to_string(pil_img, lang=resolved_langs, config="--oem 1")
+        return pytesseract.image_to_string(pil_img, lang=resolved_langs)
     except Exception as e:
         logger.warning(
             "Tesseract OCR failed on page %d with lang=%s: %s; falling back to 'eng'",
@@ -172,8 +201,7 @@ def run_ocr_on_png_bytes(
         try:
             import pytesseract
 
-            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-            return pytesseract.image_to_string(pil_img, lang="eng", config="--oem 1")
+            return pytesseract.image_to_string(pil_img, lang="eng")
         except Exception as e2:
             logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
             # EasyOCR fallback only if Tesseract raises and easyocr is configured or installed
@@ -182,7 +210,8 @@ def run_ocr_on_png_bytes(
                     text = _run_easyocr(pil_img, pno, resolved_langs)
                     logger.info("EasyOCR fallback succeeded on page %d", pno)
                     return text
-                except Exception:
+                except Exception as e3:
+                    logger.error("EasyOCR fallback failed on page %d: %s", pno, e3)
                     return ""
             return ""
 
