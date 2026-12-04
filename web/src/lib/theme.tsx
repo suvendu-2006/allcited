@@ -82,16 +82,24 @@ const DARK_CSS_VARS: Record<string, string> = {
 
 function syncRootTheme(nextTheme: Theme) {
   const root = document.documentElement;
+  const body = document.body;
   if (nextTheme === "dark") {
     root.classList.add("dark");
   } else {
     root.classList.remove("dark");
   }
   root.style.colorScheme = nextTheme;
-  // Set CSS custom properties directly on <html> so Safari/WebKit immediately invalidates and repaints var(--...) consumers
+  root.dataset.theme = nextTheme;
+  if (body) {
+    body.dataset.theme = nextTheme;
+  }
+  // Set CSS custom properties directly on <html> and <body> so Safari/WebKit immediately invalidates and repaints var(--...) consumers
   const vars = nextTheme === "dark" ? DARK_CSS_VARS : LIGHT_CSS_VARS;
   for (const [key, value] of Object.entries(vars)) {
     root.style.setProperty(key, value);
+    if (body) {
+      body.style.setProperty(key, value);
+    }
   }
 }
 
@@ -135,6 +143,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     syncRootTheme(nextTheme);
     // Force Safari/WebKit to synchronously invalidate and repaint CSS variables & backdrop-filter layers
     void document.documentElement.offsetHeight;
+    void document.body?.offsetHeight;
   }, []);
 
   const setTheme = useCallback((nextTheme: Theme) => {

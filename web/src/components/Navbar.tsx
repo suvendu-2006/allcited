@@ -8,6 +8,7 @@ import { dark } from "@clerk/themes";
 import { InteractiveOrbitClock } from "./ui/InteractiveOrbitClock";
 import { Button } from "./ui/button";
 import { Settings, Menu, X } from "lucide-react";
+import { useTheme } from "@/lib/theme";
 
 interface NavbarProps {
   onOpenSettings?: () => void;
@@ -19,6 +20,7 @@ interface NavbarProps {
 
 export function Navbar({ onOpenSettings, onOpenWorkspace, onGoHome, isInApp }: NavbarProps) {
   const pathname = usePathname();
+  const { theme } = useTheme();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const isAppView = isInApp || pathname === "/exam" || pathname === "/library" || pathname === "/dev";
 
@@ -29,7 +31,13 @@ export function Navbar({ onOpenSettings, onOpenWorkspace, onGoHome, isInApp }: N
 
   return (
     <>
-      <header className="sticky top-0 z-40 w-full border-b border-border bg-bg-surface/90 backdrop-blur-md px-3 sm:px-8 h-16 flex items-center justify-between flex-shrink-0 transition-colors select-none">
+      <header
+        className="sticky top-0 z-40 w-full border-b border-border bg-bg-surface/90 backdrop-blur-md px-3 sm:px-8 h-16 flex items-center justify-between flex-shrink-0 transition-colors select-none"
+        style={{
+          backgroundColor:
+            theme === "dark" ? "rgba(23, 21, 20, 0.9)" : "rgba(255, 255, 255, 0.9)",
+        }}
+      >
         {/* Left: Desktop navigation links (hidden on mobile) */}
         <div className="hidden md:flex items-center gap-6">
           <nav className="flex items-center gap-5 text-xs font-mono text-gray-warm">

@@ -88,7 +88,14 @@ export function EmberAurora() {
       </div>
 
       {/* Scrim Gradient for text contrast */}
-      <div className="absolute inset-0 bg-gradient-to-b from-transparent via-bg-base/5 to-bg-base dark:via-bg-base/10 pointer-events-none" />
+      <div
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background: isDark
+            ? "linear-gradient(to bottom, rgba(13, 12, 11, 0) 0%, rgba(13, 12, 11, 0.1) 50%, #0D0C0B 100%)"
+            : "linear-gradient(to bottom, rgba(245, 242, 234, 0) 0%, rgba(245, 242, 234, 0.05) 50%, #F5F2EA 100%)",
+        }}
+      />
     </div>
   );
 }
