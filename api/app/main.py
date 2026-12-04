@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import threading
+import time
 import uuid
+import weakref
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -729,6 +732,45 @@ async def list_models():
     }
 
 
+_INGEST_JOBS_MAX = 200
+_INGEST_JOB_TTL_SECONDS = 30 * 60
+_ingest_jobs: Dict[str, Dict[str, Any]] = {}
+_ingest_jobs_lock = threading.Lock()
+_ingest_background_tasks: set[asyncio.Task] = set()
+_INGEST_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_ingest_semaphores_lock = threading.Lock()
+
+
+def _get_ingest_semaphore() -> asyncio.Semaphore:
+    """Return the bounded ingest semaphore for the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    with _ingest_semaphores_lock:
+        sem = _INGEST_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(2)
+            _INGEST_SEMAPHORES[loop] = sem
+        return sem
+
+
+def _cleanup_ingest_jobs_locked(now: float) -> None:
+    """Evict expired or excess ingest jobs; caller must hold _ingest_jobs_lock."""
+    expired_ids = [
+        jid
+        for jid, j in _ingest_jobs.items()
+        if (now - j["created_at"]) > _INGEST_JOB_TTL_SECONDS
+    ]
+    for jid in expired_ids:
+        del _ingest_jobs[jid]
+
+    while len(_ingest_jobs) >= _INGEST_JOBS_MAX:
+        finished = [jid for jid, j in _ingest_jobs.items() if j["status"] != "processing"]
+        candidates = finished if finished else list(_ingest_jobs.keys())
+        oldest_jid = min(candidates, key=lambda jid: _ingest_jobs[jid]["created_at"])
+        del _ingest_jobs[oldest_jid]
+
+
 @app.post(
     "/v1/ingest",
     response_model=IngestResponse,
@@ -739,6 +781,7 @@ async def list_models():
 async def ingest_document(
     file: Optional[UploadFile] = File(None),
     url: Optional[str] = Form(None),
+    async_mode: bool = Query(False),
     user_id: Optional[str] = Depends(get_optional_user),
     _rate_limit: None = Depends(rate_limit_ingest_dep),
 ):
@@ -826,16 +869,113 @@ async def ingest_document(
     check_plan_limit(user_id=user_id, feature="file_upload", value=len(content_bytes))
 
     session_store = get_session_store()
+    if async_mode:
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        initial_stage = "Starting document analysis…"
+        with _ingest_jobs_lock:
+            _cleanup_ingest_jobs_locked(time.time())
+            _ingest_jobs[job_id] = {
+                "job_id": job_id,
+                "user_id": user_id,
+                "status": "processing",
+                "stage": initial_stage,
+                "completed_pages": 0,
+                "total_pages": 0,
+                "created_at": time.time(),
+                "result": None,
+                "error": None,
+            }
+
+        def _on_progress(completed_pages: int, total_pages: int, stage: str) -> None:
+            with _ingest_jobs_lock:
+                job = _ingest_jobs.get(job_id)
+                if job is not None and job["status"] == "processing":
+                    job["completed_pages"] = completed_pages
+                    job["total_pages"] = total_pages
+                    job["stage"] = stage
+
+        async def _run_async_ingest() -> None:
+            try:
+                async with _get_ingest_semaphore():
+                    session = await asyncio.to_thread(
+                        session_store.create_session_from_bytes,
+                        filename=target_filename,
+                        content=content_bytes,
+                        max_file_size_bytes=max_allowed,
+                        progress_callback=_on_progress,
+                        user_id=user_id,
+                    )
+
+                result_payload = IngestResponse(
+                    session_id=session.session_id,
+                    filename=session.filename,
+                    chunk_count=len(session.chunks),
+                    page_count=session.page_count,
+                    file_size_bytes=session.file_size_bytes,
+                    status="ready",
+                    reused_chunks=session.delta_stats.get("reused", 0),
+                    new_chunks=session.delta_stats.get("new", len(session.chunks)),
+                ).model_dump()
+
+                with _ingest_jobs_lock:
+                    job = _ingest_jobs.get(job_id)
+                    if job is not None:
+                        job["status"] = "ready"
+                        job["stage"] = "Ready"
+                        job["completed_pages"] = session.page_count
+                        job["total_pages"] = session.page_count
+                        job["result"] = result_payload
+            except HTTPException as exc:
+                detail = exc.detail
+                if isinstance(detail, dict):
+                    err_obj = (
+                        detail.get("error") if isinstance(detail.get("error"), dict) else detail
+                    )
+                    err_code = str(err_obj.get("code") or "ingest_failed")
+                    err_msg = str(err_obj.get("message") or str(detail))
+                else:
+                    err_code = "ingest_failed"
+                    err_msg = str(detail) if detail else "Document ingestion failed"
+                with _ingest_jobs_lock:
+                    job = _ingest_jobs.get(job_id)
+                    if job is not None:
+                        job["status"] = "failed"
+                        job["stage"] = "Failed"
+                        job["error"] = {"code": err_code, "message": err_msg}
+            except Exception:
+                logger.exception("Async ingest job %s failed", job_id)
+                with _ingest_jobs_lock:
+                    job = _ingest_jobs.get(job_id)
+                    if job is not None:
+                        job["status"] = "failed"
+                        job["stage"] = "Failed"
+                        job["error"] = {
+                            "code": "ingest_failed",
+                            "message": "Document processing failed unexpectedly. Please try again.",
+                        }
+
+        task = asyncio.create_task(_run_async_ingest())
+        _ingest_background_tasks.add(task)
+        task.add_done_callback(_ingest_background_tasks.discard)
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "processing",
+                "stage": initial_stage,
+                "completed_pages": 0,
+                "total_pages": 0,
+            },
+        )
+
     session = await asyncio.to_thread(
         session_store.create_session_from_bytes,
         filename=target_filename,
         content=content_bytes,
         max_file_size_bytes=max_allowed,
+        user_id=user_id,
     )
-    if user_id:
-        session.user_id = user_id
-
-    get_platform_stats().record_chunks(len(session.chunks))
 
     return IngestResponse(
         session_id=session.session_id,
@@ -847,6 +987,41 @@ async def ingest_document(
         reused_chunks=session.delta_stats.get("reused", 0),
         new_chunks=session.delta_stats.get("new", len(session.chunks)),
     )
+
+
+@app.get(
+    "/v1/ingest/status/{job_id}",
+    summary="Get status and page-level progress for an async ingest job",
+    operation_id="getIngestStatus",
+    tags=["Ingestion"],
+)
+async def get_ingest_status(
+    job_id: str,
+    user_id: Optional[str] = Depends(get_optional_user),
+):
+    """Return status, page-level progress, and final result or error for an async ingest job."""
+    with _ingest_jobs_lock:
+        _cleanup_ingest_jobs_locked(time.time())
+        job = _ingest_jobs.get(job_id)
+        if job is None or (job["user_id"] is not None and job["user_id"] != user_id):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "job_not_found",
+                        "message": "Ingest job not found or expired",
+                    }
+                },
+            )
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "stage": job["stage"],
+            "completed_pages": job["completed_pages"],
+            "total_pages": job["total_pages"],
+            "result": job.get("result"),
+            "error": job.get("error"),
+        }
 
 
 @app.post(
@@ -893,11 +1068,8 @@ async def ingest_url_endpoint(
         filename=target_url,
         content=content_bytes,
         max_file_size_bytes=max_allowed,
+        user_id=user_id,
     )
-    if user_id:
-        session.user_id = user_id
-
-    get_platform_stats().record_chunks(len(session.chunks))
 
     return IngestResponse(
         session_id=session.session_id,
@@ -1001,8 +1173,7 @@ def hydrate_session_from_library(
                 user_id=clean_user_id,
             )
             session_store = get_session_store()
-            session_store._evict_lru_if_needed()
-            session_store._sessions[clean_session_id] = session
+            session_store.put_session(clean_session_id, session)
             return session
 
     return None

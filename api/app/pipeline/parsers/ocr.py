@@ -3,7 +3,9 @@ OCR provider interface supporting Tesseract and EasyOCR.
 Configured via OCR_PROVIDER ('tesseract' or 'easyocr') and OCR_LANGS ('eng+hin').
 """
 
+import importlib.util
 import logging
+import os
 import re
 import threading
 from io import BytesIO
@@ -59,8 +61,7 @@ def parse_easyocr_langs(langs_str: str) -> List[str]:
 
 def get_easyocr_reader(langs: Optional[List[str]] = None) -> Any:
     """
-    Get or create module-level singleton EasyOCR reader instance.
-    Cached at module level so initialization overhead (20-30s) occurs only once per process.
+    Get or create cached EasyOCR reader instance under _EASYOCR_LOCK.
     """
     global _EASYOCR_SINGLETON, _EASYOCR_SINGLETON_KEY, _EASYOCR_INIT_COUNT
     import easyocr
@@ -68,40 +69,125 @@ def get_easyocr_reader(langs: Optional[List[str]] = None) -> Any:
     target_langs = langs or ["en", "hi"]
     key = "+".join(sorted(target_langs))
 
-    # Fast path if already initialized for matching or superset languages
-    if _EASYOCR_SINGLETON is not None and (
-        _EASYOCR_SINGLETON_KEY == key
-        or (
-            _EASYOCR_SINGLETON_KEY
-            and "en" in _EASYOCR_SINGLETON_KEY
-            and "hi" in _EASYOCR_SINGLETON_KEY
-            and all(lang_code in ["en", "hi"] for lang_code in target_langs)
-        )
-    ):
-        return _EASYOCR_SINGLETON
-
     with _EASYOCR_LOCK:
-        if _EASYOCR_SINGLETON is not None and (
-            _EASYOCR_SINGLETON_KEY == key
-            or (
-                _EASYOCR_SINGLETON_KEY
-                and "en" in _EASYOCR_SINGLETON_KEY
-                and "hi" in _EASYOCR_SINGLETON_KEY
-                and all(lang_code in ["en", "hi"] for lang_code in target_langs)
-            )
-        ):
-            return _EASYOCR_SINGLETON
+        if key in _EASYOCR_READERS:
+            return _EASYOCR_READERS[key]
+
+        if all(lang_code in ["en", "hi"] for lang_code in target_langs):
+            for existing_key, existing_reader in _EASYOCR_READERS.items():
+                existing_parts = existing_key.split("+")
+                if "en" in existing_parts and "hi" in existing_parts:
+                    return existing_reader
 
         _EASYOCR_INIT_COUNT += 1
         logger.info(
-            "Initializing module-level singleton EasyOCR reader (init_count=%d) for languages: %s",
+            "Initializing module-level EasyOCR reader (init_count=%d) for languages: %s",
             _EASYOCR_INIT_COUNT,
             target_langs,
         )
-        _EASYOCR_SINGLETON = easyocr.Reader(target_langs, gpu=False)
+        reader = easyocr.Reader(target_langs, gpu=False)
+        _EASYOCR_READERS[key] = reader
+        _EASYOCR_SINGLETON = reader
         _EASYOCR_SINGLETON_KEY = key
-        _EASYOCR_READERS[key] = _EASYOCR_SINGLETON
-        return _EASYOCR_SINGLETON
+        return reader
+
+
+def _resolve_ocr_config(
+    langs: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> tuple[str, str]:
+    """Resolve OCR provider and language specification from explicit args or settings."""
+    settings = None
+    try:
+        settings = get_settings()
+    except Exception:
+        pass
+
+    if provider is None:
+        resolved_provider = (
+            getattr(settings, "OCR_PROVIDER", "tesseract").lower() if settings else "tesseract"
+        )
+    else:
+        resolved_provider = provider.lower()
+
+    if langs is None:
+        resolved_langs = getattr(settings, "OCR_LANGS", "eng+hin") if settings else "eng+hin"
+    else:
+        resolved_langs = langs
+
+    return resolved_provider, resolved_langs
+
+
+def _run_easyocr(pil_img: Image.Image, pno: int, langs: str) -> str:
+    """Run EasyOCR on a decoded PIL image."""
+    parsed_langs = parse_easyocr_langs(langs)
+    reader = get_easyocr_reader(parsed_langs)
+    np_img = np.array(pil_img)
+    lines = reader.readtext(np_img, detail=0)
+    return "\n\n".join(line.strip() for line in lines if line.strip())
+
+
+def run_ocr_on_png_bytes(
+    img_bytes: bytes,
+    pno: int,
+    langs: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> str:
+    """
+    Decode PNG image bytes and perform OCR using 'tesseract' or 'easyocr' provider.
+    Thread-safe because it operates on in-memory bytes rather than a PyMuPDF Page.
+    """
+    if not img_bytes:
+        return ""
+
+    resolved_provider, resolved_langs = _resolve_ocr_config(langs=langs, provider=provider)
+
+    try:
+        with Image.open(BytesIO(img_bytes)) as img:
+            img.load()
+            pil_img = img.copy()
+    except Exception as e:
+        logger.error("Failed to decode image bytes for page %d: %s", pno, e)
+        return ""
+
+    if resolved_provider == "easyocr":
+        try:
+            return _run_easyocr(pil_img, pno, resolved_langs)
+        except Exception as e:
+            logger.error("EasyOCR failed on page %d with langs=%s: %s", pno, resolved_langs, e)
+            return ""
+
+    try:
+        import pytesseract
+
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+        return pytesseract.image_to_string(pil_img, lang=resolved_langs, config="--oem 1")
+    except Exception as e:
+        logger.warning(
+            "Tesseract OCR failed on page %d with lang=%s: %s; falling back to 'eng'",
+            pno,
+            resolved_langs,
+            e,
+        )
+        try:
+            import pytesseract
+
+            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            return pytesseract.image_to_string(pil_img, lang="eng", config="--oem 1")
+        except Exception as e2:
+            logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
+            # EasyOCR fallback only if Tesseract raises and easyocr is configured or installed
+            if (
+                resolved_provider == "easyocr"
+                or importlib.util.find_spec("easyocr") is not None
+            ):
+                try:
+                    text = _run_easyocr(pil_img, pno, resolved_langs)
+                    logger.info("EasyOCR fallback succeeded on page %d", pno)
+                    return text
+                except Exception:
+                    return ""
+            return ""
 
 
 def run_ocr(
@@ -114,68 +200,11 @@ def run_ocr(
     Perform OCR on a fitz Page using either 'tesseract' or 'easyocr' provider.
     Returns extracted text string.
     """
-    settings = None
     try:
-        settings = get_settings()
-    except Exception:
-        pass
-
-    if provider is None:
-        provider = (
-            getattr(settings, "OCR_PROVIDER", "tesseract").lower() if settings else "tesseract"
-        )
-    else:
-        provider = provider.lower()
-
-    if langs is None:
-        langs = getattr(settings, "OCR_LANGS", "eng+hin") if settings else "eng+hin"
-
-    # 1. Render page to image
-    try:
-        pix = page.get_pixmap(dpi=200)
+        pix = page.get_pixmap(dpi=150)
         img_bytes = pix.tobytes("png")
-        pil_img = Image.open(BytesIO(img_bytes))
     except Exception as e:
         logger.error("Failed to render page %d to pixmap: %s", pno, e)
         return ""
 
-    # 2. EasyOCR provider
-    if provider == "easyocr":
-        try:
-            parsed_langs = parse_easyocr_langs(langs)
-            reader = get_easyocr_reader(parsed_langs)
-            np_img = np.array(pil_img)
-            lines = reader.readtext(np_img, detail=0)
-            return "\n\n".join(line.strip() for line in lines if line.strip())
-        except Exception as e:
-            logger.error("EasyOCR failed on page %d with langs=%s: %s", pno, langs, e)
-            return ""
-
-    # 3. Tesseract provider
-    try:
-        import pytesseract
-
-        return pytesseract.image_to_string(pil_img, lang=langs)
-    except Exception as e:
-        logger.warning(
-            "Tesseract OCR failed on page %d with lang=%s: %s; falling back to 'eng'",
-            pno,
-            langs,
-            e,
-        )
-        try:
-            import pytesseract
-
-            return pytesseract.image_to_string(pil_img, lang="eng")
-        except Exception as e2:
-            logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
-            # Try EasyOCR as last resort fallback if installed
-            try:
-                parsed_langs = parse_easyocr_langs(langs)
-                reader = get_easyocr_reader(parsed_langs)
-                np_img = np.array(pil_img)
-                lines = reader.readtext(np_img, detail=0)
-                logger.info("EasyOCR fallback succeeded on page %d", pno)
-                return "\n\n".join(line.strip() for line in lines if line.strip())
-            except Exception:
-                return ""
+    return run_ocr_on_png_bytes(img_bytes, pno, langs=langs, provider=provider)

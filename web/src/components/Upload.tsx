@@ -30,8 +30,19 @@ const PROCESSING_STEPS = [
 ];
 const UPLOAD_TIMEOUT_MS = 240000;
 const URL_TIMEOUT_MS = 90000;
+const POLL_INTERVAL_MS = 1200;
+const POLL_DEADLINE_MS = 300000;
+const POLL_REQUEST_TIMEOUT_MS = 15000;
+const MAX_TRANSIENT_POLL_RETRIES = 2;
 const UPLOAD_TIMEOUT_ERROR_MSG =
   "Upload timed out after 4 minutes waiting for the citation engine. Please check your connection and try again.";
+const POLL_TIMEOUT_ERROR_MSG =
+  "Document processing timed out after 5 minutes waiting for the citation engine. Please try again.";
+const JOB_EXPIRED_ERROR_MSG =
+  "Upload session expired on the server — please try again.";
+const AUTH_EXPIRED_ERROR_MSG =
+  "Session authentication expired — please refresh and try again.";
+const RECONNECTING_STATUS_LABEL = "Reconnecting to citation engine…";
 const NETWORK_ERROR_MSG =
   "Could not reach the citation engine. If the cloud backend was sleeping, please wait a few seconds and try again.";
 
@@ -56,6 +67,24 @@ interface IngestSuccessResponse {
   chunk_count?: number;
   page_count?: number;
   title?: string;
+}
+
+interface IngestAsyncAcceptedResponse {
+  job_id: string;
+  status?: string;
+}
+
+interface IngestJobStatusResponse {
+  job_id?: string;
+  status?: string;
+  stage?: string;
+  completed_pages?: number;
+  total_pages?: number;
+  result?: IngestSuccessResponse;
+  error?: {
+    code?: string;
+    message?: string;
+  };
 }
 
 class RetryableNetworkError extends Error {
@@ -145,6 +174,36 @@ export function Upload({
     }
   };
 
+  const getAuthHeaders = async (): Promise<Record<string, string>> => {
+    const token = await getOptionalAuthToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  };
+
+  const mapIngestErrorMessage = (
+    code?: string,
+    msg?: string,
+    httpStatus?: number
+  ): string => {
+    if (
+      code === "plan_limit_reached" ||
+      code === "doc_too_large" ||
+      httpStatus === 413 ||
+      httpStatus === 402
+    ) {
+      return msg || "That's a big one. Free takes up to 10 MB — Pro takes 100.";
+    }
+    if (code === "doc_unreadable") {
+      return "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.";
+    }
+    if (httpStatus !== undefined && (httpStatus === 404 || httpStatus >= 500)) {
+      return `Citation engine is unreachable (${httpStatus}). The backend space may still be starting up — please try again in a moment.`;
+    }
+    return (
+      msg ||
+      "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved."
+    );
+  };
+
   const isAbortError = (err: unknown): boolean =>
     Boolean(
       err &&
@@ -173,18 +232,34 @@ export function Upload({
   const fetchWithRetry = async (
     endpoint: string,
     init: RequestInit,
-    timeoutMs: number
+    timeoutMs: number,
+    getHeaders: () => Promise<Record<string, string>>
   ): Promise<Response> => {
     let lastNetworkErr: unknown = null;
 
     // Retry loop to handle Hugging Face Spaces cold start / container spin-up
     for (let attempt = 1; attempt <= 2; attempt++) {
-      if (userCancelledRef.current) {
+      if (userCancelledRef.current || !isMountedRef.current) {
         throw new DOMException("Aborted", "AbortError");
       }
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+
+      const dynamicHeaders = await getHeaders();
+      if (
+        userCancelledRef.current ||
+        !isMountedRef.current ||
+        controller.signal.aborted
+      ) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      const headers = new Headers(init.headers);
+      for (const [key, value] of Object.entries(dynamicHeaders)) {
+        headers.set(key, value);
+      }
+
       let timedOut = false;
       const timeoutId = setTimeout(() => {
         timedOut = true;
@@ -195,10 +270,11 @@ export function Upload({
       try {
         res = await fetch(endpoint, {
           ...init,
+          headers,
           signal: controller.signal,
         });
       } catch (fetchErr) {
-        if (userCancelledRef.current) {
+        if (userCancelledRef.current || !isMountedRef.current) {
           throw fetchErr;
         }
         if (timedOut) {
@@ -233,7 +309,7 @@ export function Upload({
   const uploadWithRetry = async (
     endpoint: string,
     formData: FormData,
-    token: string | null,
+    getHeaders: () => Promise<Record<string, string>>,
     timeoutMs: number
   ): Promise<{ status: number; responseText: string }> => {
     let lastNetworkErr: unknown = null;
@@ -251,6 +327,15 @@ export function Upload({
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+
+      const authHeaders = await getHeaders();
+      if (
+        userCancelledRef.current ||
+        !isMountedRef.current ||
+        controller.signal.aborted
+      ) {
+        throw new DOMException("Aborted", "AbortError");
+      }
 
       let processingInterval: ReturnType<typeof setInterval> | null = null;
       const clearProcessingInterval = () => {
@@ -290,8 +375,8 @@ export function Upload({
 
             xhr.open("POST", endpoint, true);
             xhr.timeout = timeoutMs;
-            if (token) {
-              xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+            for (const [key, value] of Object.entries(authHeaders)) {
+              xhr.setRequestHeader(key, value);
             }
 
             if (xhr.upload) {
@@ -395,6 +480,9 @@ export function Upload({
         if (err instanceof RetryableNetworkError) {
           lastNetworkErr = err;
           if (attempt < 2) {
+            if (isMountedRef.current) {
+              setStatusLabel(RECONNECTING_STATUS_LABEL);
+            }
             await waitWithAbort(2500, controller.signal);
             continue;
           }
@@ -407,6 +495,9 @@ export function Upload({
 
       // If server responded with 502/503/504 (starting up), retry after short delay
       if ([502, 503, 504].includes(res.status) && attempt < 2) {
+        if (isMountedRef.current) {
+          setStatusLabel(RECONNECTING_STATUS_LABEL);
+        }
         await waitWithAbort(2500, controller.signal);
         continue;
       }
@@ -414,6 +505,198 @@ export function Upload({
     }
 
     throw lastNetworkErr || new Error("Failed to connect to the backend server.");
+  };
+
+  const pollIngestJob = async (
+    baseUrl: string,
+    jobId: string,
+    getHeaders: () => Promise<Record<string, string>>
+  ): Promise<IngestSuccessResponse> => {
+    const pollController = new AbortController();
+    abortControllerRef.current = pollController;
+    const statusEndpoint = `${baseUrl}/v1/ingest/status/${encodeURIComponent(jobId)}`;
+    const deadline = Date.now() + POLL_DEADLINE_MS;
+    let transientFailures = 0;
+
+    while (Date.now() < deadline) {
+      if (
+        userCancelledRef.current ||
+        !isMountedRef.current ||
+        pollController.signal.aborted
+      ) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      const headers = await getHeaders();
+      if (
+        userCancelledRef.current ||
+        !isMountedRef.current ||
+        pollController.signal.aborted
+      ) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      if (isSignedIn && !headers.Authorization) {
+        transientFailures += 1;
+        if (transientFailures > MAX_TRANSIENT_POLL_RETRIES) {
+          throw new Error(AUTH_EXPIRED_ERROR_MSG);
+        }
+        const remainingWait = deadline - Date.now();
+        if (remainingWait <= 0) {
+          break;
+        }
+        await waitWithAbort(
+          Math.min(POLL_INTERVAL_MS, remainingWait),
+          pollController.signal
+        );
+        continue;
+      }
+
+      const reqController = new AbortController();
+      const onPollAbort = () => reqController.abort();
+      pollController.signal.addEventListener("abort", onPollAbort, { once: true });
+
+      const remainingBeforeFetch = deadline - Date.now();
+      if (remainingBeforeFetch <= 0) {
+        pollController.signal.removeEventListener("abort", onPollAbort);
+        break;
+      }
+
+      let reqTimedOut = false;
+      const reqTimeoutId = setTimeout(() => {
+        reqTimedOut = true;
+        reqController.abort();
+      }, Math.min(POLL_REQUEST_TIMEOUT_MS, remainingBeforeFetch));
+
+      let res: Response;
+      try {
+        res = await fetch(statusEndpoint, {
+          method: "GET",
+          headers,
+          signal: reqController.signal,
+        });
+      } catch (err) {
+        if (
+          userCancelledRef.current ||
+          !isMountedRef.current ||
+          pollController.signal.aborted
+        ) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (isAbortError(err) && !reqTimedOut) {
+          throw err;
+        }
+        transientFailures += 1;
+        if (transientFailures > MAX_TRANSIENT_POLL_RETRIES) {
+          throw reqTimedOut
+            ? new Error(POLL_TIMEOUT_ERROR_MSG)
+            : err;
+        }
+        const remainingWait = deadline - Date.now();
+        if (remainingWait <= 0) {
+          break;
+        }
+        await waitWithAbort(
+          Math.min(POLL_INTERVAL_MS, remainingWait),
+          pollController.signal
+        );
+        continue;
+      } finally {
+        clearTimeout(reqTimeoutId);
+        pollController.signal.removeEventListener("abort", onPollAbort);
+      }
+
+      if (res.status === 404) {
+        throw new Error(JOB_EXPIRED_ERROR_MSG);
+      }
+
+      if ([502, 503, 504].includes(res.status)) {
+        transientFailures += 1;
+        if (transientFailures > MAX_TRANSIENT_POLL_RETRIES) {
+          throw new Error(mapIngestErrorMessage(undefined, undefined, res.status));
+        }
+        const remainingWait = deadline - Date.now();
+        if (remainingWait <= 0) {
+          break;
+        }
+        await waitWithAbort(
+          Math.min(POLL_INTERVAL_MS, remainingWait),
+          pollController.signal
+        );
+        continue;
+      }
+
+      const rawText = await res.text().catch(() => "");
+
+      if (!res.ok) {
+        const errJson = parseJsonSafely<IngestErrorResponse>(rawText);
+        const code = errJson?.detail?.error?.code || errJson?.error?.code;
+        const msg = errJson?.detail?.error?.message || errJson?.error?.message;
+        throw new Error(mapIngestErrorMessage(code, msg, res.status));
+      }
+
+      const job = parseJsonSafely<IngestJobStatusResponse>(rawText);
+      if (!job) {
+        throw new Error(
+          "Received an invalid response from the citation engine. Please try again."
+        );
+      }
+
+      transientFailures = 0;
+
+      if (
+        typeof job.stage === "string" &&
+        job.stage.trim() &&
+        isMountedRef.current &&
+        !userCancelledRef.current
+      ) {
+        setStatusLabel(job.stage.trim());
+      }
+
+      const totalPages =
+        typeof job.total_pages === "number" && Number.isFinite(job.total_pages)
+          ? job.total_pages
+          : 0;
+      const completedPages =
+        typeof job.completed_pages === "number" &&
+        Number.isFinite(job.completed_pages)
+          ? job.completed_pages
+          : 0;
+      if (totalPages > 0 && isMountedRef.current && !userCancelledRef.current) {
+        const ratio = Math.min(Math.max(completedPages / totalPages, 0), 1);
+        setProgressPercent(Math.round(80 + ratio * 18));
+      }
+
+      if (job.status === "ready") {
+        if (
+          job.result &&
+          typeof job.result.session_id === "string" &&
+          job.result.session_id
+        ) {
+          return job.result;
+        }
+        throw new Error(
+          "Received an invalid response from the citation engine. Please try again."
+        );
+      }
+
+      if (job.status === "failed") {
+        throw new Error(
+          mapIngestErrorMessage(job.error?.code, job.error?.message)
+        );
+      }
+
+      const remainingWait = deadline - Date.now();
+      if (remainingWait <= 0) {
+        break;
+      }
+      await waitWithAbort(
+        Math.min(POLL_INTERVAL_MS, remainingWait),
+        pollController.signal
+      );
+    }
+
+    throw new Error(POLL_TIMEOUT_ERROR_MSG);
   };
 
   const validateFile = (file: File): string | null => {
@@ -453,37 +736,56 @@ export function Upload({
     setIsUploading(true);
 
     try {
-      const token = await getOptionalAuthToken();
-      if (userCancelledRef.current || !isMountedRef.current) {
-        return;
-      }
-
       const formData = new FormData();
       formData.append("file", file);
 
-      const endpoint = `${apiUrl.replace(/\/$/, "")}/v1/ingest`;
-      const res = await uploadWithRetry(endpoint, formData, token, UPLOAD_TIMEOUT_MS);
+      const baseUrl = apiUrl.replace(/\/$/, "");
+      const endpoint = `${baseUrl}/v1/ingest?async_mode=1`;
+      const res = await uploadWithRetry(
+        endpoint,
+        formData,
+        getAuthHeaders,
+        UPLOAD_TIMEOUT_MS
+      );
 
       if (res.status < 200 || res.status >= 300) {
         const errJson = parseJsonSafely<IngestErrorResponse>(res.responseText);
         const code = errJson?.detail?.error?.code || errJson?.error?.code;
         const msg = errJson?.detail?.error?.message || errJson?.error?.message;
-        if (code === "plan_limit_reached" || code === "doc_too_large" || res.status === 413 || res.status === 402) {
-          throw new Error(msg || "That's a big one. Free takes up to 10 MB — Pro takes 100.");
-        }
-        if (code === "doc_unreadable") {
-          throw new Error("Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.");
-        }
-        if (res.status === 404 || res.status >= 500) {
-          throw new Error(`Citation engine is unreachable (${res.status}). The backend space may still be starting up — please try again in a moment.`);
-        }
-        throw new Error(msg || "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.");
+        throw new Error(mapIngestErrorMessage(code, msg, res.status));
       }
 
-      const data = parseJsonSafely<IngestSuccessResponse>(res.responseText);
-      if (!data) {
-        throw new Error("Received an invalid response from the citation engine. Please try again.");
+      let data: IngestSuccessResponse | null = null;
+      if (res.status === 202) {
+        const accepted = parseJsonSafely<IngestAsyncAcceptedResponse>(
+          res.responseText
+        );
+        if (
+          !accepted?.job_id ||
+          typeof accepted.job_id !== "string" ||
+          !accepted.job_id.trim()
+        ) {
+          throw new Error(
+            "Received an invalid response from the citation engine. Please try again."
+          );
+        }
+        data = await pollIngestJob(
+          baseUrl,
+          accepted.job_id.trim(),
+          getAuthHeaders
+        );
+      } else {
+        const syncData = parseJsonSafely<IngestSuccessResponse>(
+          res.responseText
+        );
+        if (!syncData || !syncData.session_id) {
+          throw new Error(
+            "Received an invalid response from the citation engine. Please try again."
+          );
+        }
+        data = syncData;
       }
+
       if (userCancelledRef.current || !isMountedRef.current) {
         return;
       }
@@ -538,25 +840,16 @@ export function Upload({
     setIsSubmittingUrl(true);
 
     try {
-      const token = await getOptionalAuthToken();
-      if (userCancelledRef.current || !isMountedRef.current) {
-        return;
-      }
-
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
-      }
-
       const endpoint = `${apiUrl.replace(/\/$/, "")}/v1/ingest/url`;
       const res = await fetchWithRetry(
         endpoint,
         {
           method: "POST",
-          headers,
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: urlInput.trim() }),
         },
-        URL_TIMEOUT_MS
+        URL_TIMEOUT_MS,
+        getAuthHeaders
       );
 
       if (!res.ok) {

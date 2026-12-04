@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 EMBEDDING_DIM = 384
 BATCH_SIZE = 64
+MAX_EMBED_CACHE_SIZE = 5000
 
 
 def resolve_local_model_path(model_name: str, model_type: str = "embedding") -> str:
@@ -56,31 +58,60 @@ class EmbeddingManager:
     def __init__(self, model_name: str = DEFAULT_EMBEDDING_MODEL):
         self.model_name = model_name
         self._model: SentenceTransformer | None = None
+        self._lock = threading.RLock()
+        self._encode_lock = threading.Lock()
         # Hash cache: sha256(text) -> np.ndarray (shape: (384,), dtype: float32)
         self._cache: Dict[str, np.ndarray] = {}
 
     @property
     def model(self) -> SentenceTransformer:
         if self._model is None:
-            resolved = resolve_local_model_path(self.model_name, "embedding")
-            if resolved != self.model_name:
-                logger.info("Loading embedding model from local path: %s", resolved)
-                try:
-                    self._model = SentenceTransformer(resolved, local_files_only=True)
-                except Exception as e:
-                    logger.warning(
-                        "Local embedding model load failed from %s: %s; falling back to hub",
-                        resolved,
-                        e,
-                    )
-                    self._model = SentenceTransformer(self.model_name)
-            else:
-                logger.info("Loading embedding model from Hugging Face Hub: %s", self.model_name)
-                self._model = SentenceTransformer(self.model_name)
+            with self._lock:
+                if self._model is None:
+                    resolved = resolve_local_model_path(self.model_name, "embedding")
+                    if resolved != self.model_name:
+                        logger.info("Loading embedding model from local path: %s", resolved)
+                        try:
+                            self._model = SentenceTransformer(resolved, local_files_only=True)
+                        except Exception as e:
+                            logger.warning(
+                                "Local embedding model load failed from %s: %s; falling back to hub",
+                                resolved,
+                                e,
+                            )
+                            self._model = SentenceTransformer(self.model_name)
+                    else:
+                        logger.info(
+                            "Loading embedding model from Hugging Face Hub: %s", self.model_name
+                        )
+                        self._model = SentenceTransformer(self.model_name)
         return self._model
 
     def _hash_text(self, text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _set_cache_locked(self, key: str, value: np.ndarray) -> None:
+        """Insert embedding into bounded hash cache, evicting oldest entries when full."""
+        if key not in self._cache:
+            while len(self._cache) >= MAX_EMBED_CACHE_SIZE:
+                oldest_key = next(iter(self._cache))
+                del self._cache[oldest_key]
+        self._cache[key] = value
+
+    def _encode_texts_locked(
+        self,
+        texts: List[str],
+        batch_size: int = BATCH_SIZE,
+    ) -> np.ndarray:
+        """Serialize model.encode calls to avoid concurrent PyTorch MPS command buffer crashes."""
+        with self._encode_lock:
+            return self.model.encode(
+                texts,
+                batch_size=batch_size,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+                normalize_embeddings=True,  # L2 normalization for cosine similarity
+            ).astype(np.float32)
 
     def embed_texts(
         self,
@@ -99,28 +130,24 @@ class EmbeddingManager:
         missing_texts: List[str] = []
 
         # 1. Check cache
-        for idx, text in enumerate(texts):
-            h = self._hash_text(text)
-            if h in self._cache:
-                results[idx] = self._cache[h]
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(text)
+        with self._lock:
+            for idx, text in enumerate(texts):
+                h = self._hash_text(text)
+                if h in self._cache:
+                    results[idx] = self._cache[h]
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(text)
 
         # 2. Compute missing embeddings in batches of 64
         if missing_texts:
-            embeddings = self.model.encode(
-                missing_texts,
-                batch_size=batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=True,  # L2 normalization for cosine similarity
-            ).astype(np.float32)
+            embeddings = self._encode_texts_locked(missing_texts, batch_size=batch_size)
 
-            for idx, text, emb in zip(missing_indices, missing_texts, embeddings):
-                h = self._hash_text(text)
-                self._cache[h] = emb
-                results[idx] = emb
+            with self._lock:
+                for idx, text, emb in zip(missing_indices, missing_texts, embeddings):
+                    h = self._hash_text(text)
+                    self._set_cache_locked(h, emb)
+                    results[idx] = emb
 
         return np.array(results, dtype=np.float32)
 
@@ -145,31 +172,27 @@ class EmbeddingManager:
         missing_indices: List[int] = []
         missing_texts: List[str] = []
 
-        for idx, chunk in enumerate(chunks):
-            text_to_embed = chunk.embed_text
-            h = self._hash_text(text_to_embed)
-            if h in self._cache:
-                results[idx] = self._cache[h]
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(text_to_embed)
+        with self._lock:
+            for idx, chunk in enumerate(chunks):
+                text_to_embed = chunk.embed_text
+                h = self._hash_text(text_to_embed)
+                if h in self._cache:
+                    results[idx] = self._cache[h]
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(text_to_embed)
 
         reused_count = len(chunks) - len(missing_texts)
         new_count = len(missing_texts)
 
         if missing_texts:
-            embeddings = self.model.encode(
-                missing_texts,
-                batch_size=batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-            ).astype(np.float32)
+            embeddings = self._encode_texts_locked(missing_texts, batch_size=batch_size)
 
-            for idx, text, emb in zip(missing_indices, missing_texts, embeddings):
-                h = self._hash_text(text)
-                self._cache[h] = emb
-                results[idx] = emb
+            with self._lock:
+                for idx, text, emb in zip(missing_indices, missing_texts, embeddings):
+                    h = self._hash_text(text)
+                    self._set_cache_locked(h, emb)
+                    results[idx] = emb
 
         arr = np.array(results, dtype=np.float32)
         stats = {
@@ -185,19 +208,24 @@ class EmbeddingManager:
 
     def clear_cache(self):
         """Clear the in-memory embedding cache."""
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
     @property
     def cache_size(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
 
 
 # Global singleton instance
 _embedding_manager: EmbeddingManager | None = None
+_embedding_manager_lock = threading.Lock()
 
 
 def get_embedding_manager() -> EmbeddingManager:
     global _embedding_manager
     if _embedding_manager is None:
-        _embedding_manager = EmbeddingManager()
+        with _embedding_manager_lock:
+            if _embedding_manager is None:
+                _embedding_manager = EmbeddingManager()
     return _embedding_manager

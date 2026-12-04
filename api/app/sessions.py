@@ -1,8 +1,9 @@
 import logging
 import os
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import pymupdf as fitz
 from fastapi import HTTPException, status
@@ -70,45 +71,57 @@ class SessionStore:
 
     def __init__(self):
         self._sessions: Dict[str, DocumentSession] = {}
+        self._lock = threading.RLock()
 
     def get_session(self, session_id: str) -> Optional[DocumentSession]:
-        self._cleanup_expired()
-        session = self._sessions.get(session_id)
-        if session:
-            session.touch()
-        return session
+        with self._lock:
+            self._cleanup_expired()
+            session = self._sessions.get(session_id)
+            if session:
+                session.touch()
+            return session
 
     def delete_session(self, session_id: str) -> bool:
-        if session_id in self._sessions:
-            del self._sessions[session_id]
-            return True
-        return False
+        with self._lock:
+            if session_id in self._sessions:
+                del self._sessions[session_id]
+                return True
+            return False
 
     def _cleanup_expired(self):
-        now = time.time()
-        expired_keys = [
-            sid
-            for sid, s in self._sessions.items()
-            if (now - s.last_accessed) > SESSION_TTL_SECONDS
-        ]
-        for sid in expired_keys:
-            del self._sessions[sid]
+        with self._lock:
+            now = time.time()
+            expired_keys = [
+                sid
+                for sid, s in self._sessions.items()
+                if (now - s.last_accessed) > SESSION_TTL_SECONDS
+            ]
+            for sid in expired_keys:
+                del self._sessions[sid]
 
     def _evict_lru_if_needed(self):
-        if len(self._sessions) >= MAX_SESSIONS:
-            candidates = [
-                sid
-                for sid in self._sessions
-                if not (sid.startswith("sess_shared") or sid.startswith("sess_scanned"))
-            ]
-            if candidates:
-                oldest_sid = min(candidates, key=lambda sid: self._sessions[sid].last_accessed)
-                del self._sessions[oldest_sid]
-            else:
-                oldest_sid = min(
-                    self._sessions.keys(), key=lambda sid: self._sessions[sid].last_accessed
-                )
-                del self._sessions[oldest_sid]
+        with self._lock:
+            if len(self._sessions) >= MAX_SESSIONS:
+                candidates = [
+                    sid
+                    for sid in self._sessions
+                    if not (sid.startswith("sess_shared") or sid.startswith("sess_scanned"))
+                ]
+                if candidates:
+                    oldest_sid = min(candidates, key=lambda sid: self._sessions[sid].last_accessed)
+                    del self._sessions[oldest_sid]
+                else:
+                    oldest_sid = min(
+                        self._sessions.keys(), key=lambda sid: self._sessions[sid].last_accessed
+                    )
+                    del self._sessions[oldest_sid]
+
+    def put_session(self, session_id: str, session: DocumentSession) -> None:
+        """Store or update a session under lock while enforcing TTL and LRU eviction."""
+        with self._lock:
+            self._cleanup_expired()
+            self._evict_lru_if_needed()
+            self._sessions[session_id] = session
 
     def create_session_from_bytes(
         self,
@@ -120,6 +133,8 @@ class SessionStore:
         enable_headers: bool = True,
         max_file_size_bytes: int = MAX_FILE_SIZE_BYTES,
         data: Optional[bytes] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        user_id: Optional[str] = None,
     ) -> DocumentSession:
         if data is not None:
             content = data
@@ -152,8 +167,10 @@ class SessionStore:
             try:
                 # Check page cap before full parse
                 doc = fitz.open(stream=content, filetype="pdf")
-                page_count = doc.page_count
-                doc.close()
+                try:
+                    page_count = doc.page_count
+                finally:
+                    doc.close()
                 if page_count > MAX_PAGES:
                     raise HTTPException(
                         status_code=400,
@@ -164,7 +181,11 @@ class SessionStore:
                             }
                         },
                     )
-                blocks = parse_pdf(content, source_name=filename)
+                blocks = parse_pdf(
+                    content,
+                    source_name=filename,
+                    progress_callback=progress_callback,
+                )
             except HTTPException:
                 raise
             except (PDFParserError, Exception) as e:
@@ -234,6 +255,8 @@ class SessionStore:
             )
 
         # 3. Chunk document
+        if progress_callback is not None:
+            progress_callback(page_count, page_count, "Cutting document into chunks…")
         # Plan §3.0: PPTX slide = chunk basis
         if lower_name.endswith(".pptx"):
             chunks = []
@@ -267,6 +290,8 @@ class SessionStore:
         ref_map = build_reference_map(chunks)
 
         # 5. Build In-Memory FAISS + BM25 Document Index
+        if progress_callback is not None:
+            progress_callback(page_count, page_count, "Building search index…")
         doc_index = DocumentIndex()
         embed_stats = doc_index.build(chunks)
 
@@ -314,9 +339,10 @@ class SessionStore:
             doc_index=doc_index,
             delta_stats=embed_stats,
             knowledge_graph=knowledge_graph,
+            user_id=user_id,
         )
 
-        self._sessions[session_id] = session
+        self.put_session(session_id, session)
 
         # 6. Invalidate semantic cache entries for this document
         from app.cache import get_semantic_cache
@@ -327,8 +353,9 @@ class SessionStore:
 
     @property
     def active_count(self) -> int:
-        self._cleanup_expired()
-        return len(self._sessions)
+        with self._lock:
+            self._cleanup_expired()
+            return len(self._sessions)
 
 
 # Global singleton session store

@@ -1,5 +1,6 @@
 import logging
 import math
+import threading
 from typing import List, Optional
 
 from pydantic import BaseModel, Field
@@ -38,25 +39,31 @@ class Reranker:
     def __init__(self, model_name: str = DEFAULT_RERANKER_MODEL):
         self.model_name = model_name
         self._model: Optional[CrossEncoder] = None
+        self._lock = threading.RLock()
+        self._predict_lock = threading.Lock()
 
     @property
     def model(self) -> CrossEncoder:
         if self._model is None:
-            resolved = resolve_local_model_path(self.model_name, "reranker")
-            if resolved != self.model_name:
-                logger.info("Loading reranker model from local path: %s", resolved)
-                try:
-                    self._model = CrossEncoder(resolved, local_files_only=True)
-                except Exception as e:
-                    logger.warning(
-                        "Local reranker model load failed from %s: %s; falling back to hub",
-                        resolved,
-                        e,
-                    )
-                    self._model = CrossEncoder(self.model_name)
-            else:
-                logger.info("Loading reranker model from Hugging Face Hub: %s", self.model_name)
-                self._model = CrossEncoder(self.model_name)
+            with self._lock:
+                if self._model is None:
+                    resolved = resolve_local_model_path(self.model_name, "reranker")
+                    if resolved != self.model_name:
+                        logger.info("Loading reranker model from local path: %s", resolved)
+                        try:
+                            self._model = CrossEncoder(resolved, local_files_only=True)
+                        except Exception as e:
+                            logger.warning(
+                                "Local reranker model load failed from %s: %s; falling back to hub",
+                                resolved,
+                                e,
+                            )
+                            self._model = CrossEncoder(self.model_name)
+                    else:
+                        logger.info(
+                            "Loading reranker model from Hugging Face Hub: %s", self.model_name
+                        )
+                        self._model = CrossEncoder(self.model_name)
         return self._model
 
     def rerank(
@@ -90,7 +97,8 @@ class Reranker:
         # 2. Re-rank with CrossEncoder
         try:
             pairs = [[query, sc.chunk.text] for sc in candidates]
-            raw_scores = self.model.predict(pairs)
+            with self._predict_lock:
+                raw_scores = self.model.predict(pairs)
 
             scored_items = []
             for idx, (sc, raw_score) in enumerate(zip(candidates, raw_scores)):
@@ -133,10 +141,13 @@ class Reranker:
 
 # Global singleton
 _reranker: Optional[Reranker] = None
+_reranker_lock = threading.Lock()
 
 
 def get_reranker() -> Reranker:
     global _reranker
     if _reranker is None:
-        _reranker = Reranker()
+        with _reranker_lock:
+            if _reranker is None:
+                _reranker = Reranker()
     return _reranker
