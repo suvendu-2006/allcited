@@ -104,16 +104,23 @@ def get_easyocr_reader(langs: Optional[List[str]] = None) -> Any:
 
 def get_ocr_diagnostic() -> str:
     """Return a concise diagnostic summary of available OCR binaries/languages without raising."""
-    parts: List[str] = []
+    resolved_provider, resolved_langs = _resolve_ocr_config()
+    parts: List[str] = [f"provider={resolved_provider} cfg_langs={resolved_langs}"]
     tess_bin = shutil.which("tesseract")
     if tess_bin:
         try:
             import pytesseract
 
             langs = pytesseract.get_languages(config="")
-            parts.append(f"tesseract={tess_bin} langs={','.join(langs)}")
+            langs_str = ",".join(langs)
+            try:
+                probe_img = Image.new("RGB", (120, 40), color="white")
+                pytesseract.image_to_string(probe_img, lang=resolved_langs)
+                parts.append(f"tesseract={tess_bin} langs={langs_str} tess_probe=ok")
+            except Exception as probe_exc:
+                parts.append(f"tesseract={tess_bin} langs={langs_str} tess_err={probe_exc}")
         except Exception as e:
-            parts.append(f"tesseract={tess_bin} langs_error={e}")
+            parts.append(f"tesseract={tess_bin} tess_err={e}")
     else:
         parts.append("tesseract=missing")
 
@@ -157,6 +164,22 @@ def _run_easyocr(pil_img: Image.Image, pno: int, langs: str) -> str:
     return "\n\n".join(line.strip() for line in lines if line.strip())
 
 
+def _run_tesseract(pil_img: Image.Image, pno: int, langs: str) -> str:
+    """Run Tesseract OCR on a decoded PIL image, falling back to 'eng' on language failure."""
+    import pytesseract
+
+    try:
+        return pytesseract.image_to_string(pil_img, lang=langs)
+    except Exception as e:
+        logger.warning(
+            "Tesseract OCR failed on page %d with lang=%s: %s; falling back to 'eng'",
+            pno,
+            langs,
+            e,
+        )
+        return pytesseract.image_to_string(pil_img, lang="eng")
+
+
 def run_ocr_on_png_bytes(
     img_bytes: bytes,
     pno: int,
@@ -182,38 +205,37 @@ def run_ocr_on_png_bytes(
 
     if resolved_provider == "easyocr":
         try:
-            return _run_easyocr(pil_img, pno, resolved_langs)
+            text = _run_easyocr(pil_img, pno, resolved_langs)
+            if text and text.strip():
+                return text
+            logger.warning("EasyOCR returned empty text on page %d; falling back to Tesseract", pno)
         except Exception as e:
-            logger.error("EasyOCR failed on page %d with langs=%s: %s", pno, resolved_langs, e)
+            logger.error(
+                "EasyOCR failed on page %d with langs=%s: %s; falling back to Tesseract",
+                pno,
+                resolved_langs,
+                e,
+            )
+        try:
+            return _run_tesseract(pil_img, pno, resolved_langs)
+        except Exception as e2:
+            logger.error("Tesseract fallback failed on page %d: %s", pno, e2)
             return ""
 
     try:
-        import pytesseract
-
-        return pytesseract.image_to_string(pil_img, lang=resolved_langs)
-    except Exception as e:
-        logger.warning(
-            "Tesseract OCR failed on page %d with lang=%s: %s; falling back to 'eng'",
-            pno,
-            resolved_langs,
-            e,
-        )
-        try:
-            import pytesseract
-
-            return pytesseract.image_to_string(pil_img, lang="eng")
-        except Exception as e2:
-            logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
-            # EasyOCR fallback only if Tesseract raises and easyocr is configured or installed
-            if resolved_provider == "easyocr" or importlib.util.find_spec("easyocr") is not None:
-                try:
-                    text = _run_easyocr(pil_img, pno, resolved_langs)
-                    logger.info("EasyOCR fallback succeeded on page %d", pno)
-                    return text
-                except Exception as e3:
-                    logger.error("EasyOCR fallback failed on page %d: %s", pno, e3)
-                    return ""
-            return ""
+        return _run_tesseract(pil_img, pno, resolved_langs)
+    except Exception as e2:
+        logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
+        # EasyOCR fallback only if Tesseract raises and easyocr is installed
+        if importlib.util.find_spec("easyocr") is not None:
+            try:
+                text = _run_easyocr(pil_img, pno, resolved_langs)
+                logger.info("EasyOCR fallback succeeded on page %d", pno)
+                return text
+            except Exception as e3:
+                logger.error("EasyOCR fallback failed on page %d: %s", pno, e3)
+                return ""
+        return ""
 
 
 def run_ocr(
