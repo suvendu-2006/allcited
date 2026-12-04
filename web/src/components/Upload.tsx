@@ -35,7 +35,7 @@ export function Upload({
   onUploadSuccess,
   className = "",
 }: UploadProps) {
-  const { getToken } = useAuth();
+  const { getToken, isSignedIn } = useAuth();
   const shouldReduceMotion = useReducedMotion();
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -50,6 +50,17 @@ export function Upload({
   const [isSubmittingUrl, setIsSubmittingUrl] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   // Rotating progress step simulation during upload
   useEffect(() => {
@@ -87,19 +98,124 @@ export function Upload({
     }
   }, [successInfo]);
 
+  const getOptionalAuthToken = async (): Promise<string | null> => {
+    if (!isSignedIn) return null;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        getToken().catch(() => null),
+        new Promise<null>((resolve) => {
+          timeoutId = setTimeout(() => resolve(null), 3000);
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+    }
+  };
+
+  const isAbortError = (err: unknown): boolean =>
+    Boolean(
+      err &&
+        typeof err === "object" &&
+        "name" in err &&
+        (err as { name: unknown }).name === "AbortError"
+    );
+
+  const waitWithAbort = (ms: number, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
+  const fetchWithRetry = async (
+    endpoint: string,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<Response> => {
+    let lastNetworkErr: unknown = null;
+
+    // Retry loop to handle Hugging Face Spaces cold start / container spin-up
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (userCancelledRef.current) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+
+      let res: Response;
+      try {
+        res = await fetch(endpoint, {
+          ...init,
+          signal: controller.signal,
+        });
+      } catch (fetchErr) {
+        if (userCancelledRef.current) {
+          throw fetchErr;
+        }
+        if (timedOut) {
+          throw new Error(
+            "Upload timed out waiting for the citation engine. Please check your connection and try again."
+          );
+        }
+        if (isAbortError(fetchErr)) {
+          throw fetchErr;
+        }
+        lastNetworkErr = fetchErr;
+        if (attempt < 2) {
+          await waitWithAbort(2500, controller.signal);
+          continue;
+        }
+        throw lastNetworkErr;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      // If server responded with 502/503/504 (starting up), retry after short delay
+      if ([502, 503, 504].includes(res.status) && attempt < 2) {
+        await waitWithAbort(2500, controller.signal);
+        continue;
+      }
+      return res;
+    }
+
+    throw lastNetworkErr || new Error("Failed to connect to the backend server.");
+  };
+
   const validateFile = (file: File): string | null => {
     const maxAllowed = isPro ? PRO_MAX_FILE_SIZE_BYTES : FREE_MAX_FILE_SIZE_BYTES;
     if (file.size > maxAllowed) {
       return "That's a big one. Free takes up to 10 MB — Pro takes 100.";
     }
-    const ext = "." + file.name.split(".").pop()?.toLowerCase();
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    const name = file?.name ?? "";
+    const dotIdx = name.lastIndexOf(".");
+    const ext = dotIdx > 0 ? name.slice(dotIdx).toLowerCase() : "";
+    if (!ext || !ALLOWED_EXTENSIONS.includes(ext)) {
       return "Couldn't read this file — it may be corrupt or password-protected. Nothing was saved.";
     }
     return null;
   };
 
   const handleFile = async (file: File) => {
+    if (isUploading) return;
     setErrorMessage(null);
     setSuccessInfo(null);
 
@@ -112,10 +228,15 @@ export function Upload({
       return;
     }
 
+    userCancelledRef.current = false;
     setIsUploading(true);
 
     try {
-      const token = await getToken().catch(() => null);
+      const token = await getOptionalAuthToken();
+      if (userCancelledRef.current) {
+        return;
+      }
+
       const formData = new FormData();
       formData.append("file", file);
 
@@ -125,34 +246,15 @@ export function Upload({
       }
 
       const endpoint = `${apiUrl.replace(/\/$/, "")}/v1/ingest`;
-      let res: Response | null = null;
-      let lastNetworkErr: unknown = null;
-
-      // Retry loop to handle Hugging Face Spaces cold start / container spin-up
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          res = await fetch(endpoint, {
-            method: "POST",
-            headers,
-            body: formData,
-          });
-          // If server responded with 502/503/504 (starting up), retry after short delay
-          if ([502, 503, 504].includes(res.status) && attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 2500));
-            continue;
-          }
-          break;
-        } catch (fetchErr) {
-          lastNetworkErr = fetchErr;
-          if (attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 2500));
-          }
-        }
-      }
-
-      if (!res) {
-        throw lastNetworkErr || new Error("Failed to connect to the backend server.");
-      }
+      const res = await fetchWithRetry(
+        endpoint,
+        {
+          method: "POST",
+          headers,
+          body: formData,
+        },
+        60000
+      );
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
@@ -171,6 +273,9 @@ export function Upload({
       }
 
       const data = await res.json();
+      if (userCancelledRef.current || !isMountedRef.current) {
+        return;
+      }
       const chunkCount = data.chunk_count || 0;
       const pageCount = data.page_count || 1;
       const filename = data.filename || file.name;
@@ -185,6 +290,15 @@ export function Upload({
         pageCount,
       });
     } catch (err: unknown) {
+      if (userCancelledRef.current || !isMountedRef.current) {
+        return;
+      }
+      if (isAbortError(err)) {
+        setErrorMessage(
+          "Upload timed out waiting for the citation engine. Please check your connection and try again."
+        );
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "Load failed" || msg === "Failed to fetch" || msg.toLowerCase().includes("networkerror")) {
         setErrorMessage("Could not reach the citation engine. If the cloud backend was sleeping, please wait a few seconds and try again.");
@@ -192,7 +306,10 @@ export function Upload({
         setErrorMessage(msg);
       }
     } finally {
-      setIsUploading(false);
+      abortControllerRef.current = null;
+      if (isMountedRef.current) {
+        setIsUploading(false);
+      }
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
@@ -201,46 +318,34 @@ export function Upload({
 
   const handleUrlSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
+    if (isSubmittingUrl || !urlInput.trim()) return;
 
     setErrorMessage(null);
     setSuccessInfo(null);
+    userCancelledRef.current = false;
     setIsSubmittingUrl(true);
 
     try {
-      const token = await getToken().catch(() => null);
+      const token = await getOptionalAuthToken();
+      if (userCancelledRef.current) {
+        return;
+      }
+
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) {
         headers["Authorization"] = `Bearer ${token}`;
       }
 
       const endpoint = `${apiUrl.replace(/\/$/, "")}/v1/ingest/url`;
-      let res: Response | null = null;
-      let lastNetworkErr: unknown = null;
-
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          res = await fetch(endpoint, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ url: urlInput.trim() }),
-          });
-          if ([502, 503, 504].includes(res.status) && attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 2500));
-            continue;
-          }
-          break;
-        } catch (fetchErr) {
-          lastNetworkErr = fetchErr;
-          if (attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 2500));
-          }
-        }
-      }
-
-      if (!res) {
-        throw lastNetworkErr || new Error("Failed to connect to the backend server.");
-      }
+      const res = await fetchWithRetry(
+        endpoint,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ url: urlInput.trim() }),
+        },
+        45000
+      );
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
@@ -256,6 +361,9 @@ export function Upload({
       }
 
       const data = await res.json();
+      if (userCancelledRef.current || !isMountedRef.current) {
+        return;
+      }
       const chunkCount = data.chunk_count || 0;
       const pageCount = data.page_count || 1;
       const filename = data.filename || data.title || urlInput.trim();
@@ -272,6 +380,15 @@ export function Upload({
         pageCount,
       });
     } catch (err: unknown) {
+      if (userCancelledRef.current || !isMountedRef.current) {
+        return;
+      }
+      if (isAbortError(err)) {
+        setErrorMessage(
+          "Upload timed out waiting for the citation engine. Please check your connection and try again."
+        );
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "Load failed" || msg === "Failed to fetch" || msg.toLowerCase().includes("networkerror")) {
         setErrorMessage("Could not reach the citation engine. If the cloud backend was sleeping, please wait a few seconds and try again.");
@@ -279,7 +396,10 @@ export function Upload({
         setErrorMessage(msg);
       }
     } finally {
-      setIsSubmittingUrl(false);
+      abortControllerRef.current = null;
+      if (isMountedRef.current) {
+        setIsSubmittingUrl(false);
+      }
     }
   };
 
@@ -429,7 +549,20 @@ export function Upload({
                 </div>
                 <div className="flex items-center justify-between text-[11px] font-mono text-gray-warm">
                   <span>{PROGRESS_STEPS[progressStepIdx]}</span>
-                  <span className="text-ink-ghost">{progressPercent}%</span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-ink-ghost">{progressPercent}%</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        userCancelledRef.current = true;
+                        abortControllerRef.current?.abort();
+                      }}
+                      className="pointer-events-auto cursor-pointer text-[11px] font-mono text-ink-ghost hover:text-danger underline-offset-2 hover:underline transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent-primary rounded px-1"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (

@@ -56,8 +56,15 @@ const FACE_OFFSETS = FACES.map((face) => {
  * Renders the 3D isometric tumbling-cube / rhombic geometric grid with
  * kinetic ambient waves and interactive pointer ripple reactions.
  */
-export function HeroCubesCanvas() {
+interface HeroCubesCanvasProps {
+  isDark?: boolean;
+}
+
+export function HeroCubesCanvas({ isDark: isDarkProp }: HeroCubesCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const isDarkPropRef = useRef<boolean | undefined>(isDarkProp);
+  const isDarkRef = useRef<boolean>(isDarkProp ?? false);
+  const syncThemeRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -80,7 +87,11 @@ export function HeroCubesCanvas() {
     let canvasLeft = 0;
     let canvasTop = 0;
 
-    let isDark = document.documentElement.classList.contains("dark");
+    if (isDarkPropRef.current === undefined) {
+      isDarkRef.current = document.documentElement.classList.contains("dark");
+    } else {
+      isDarkRef.current = isDarkPropRef.current;
+    }
     let isInView = true;
 
     // Precomputed grid geometry & per-bucket scratch buffers (resized on resize)
@@ -110,7 +121,7 @@ export function HeroCubesCanvas() {
         const x = cubeX[i];
         const y = cubeY[i];
         const yDist = clamp01(1 - cubeDistCenter[i] / maxDim);
-        strokeCtx.strokeStyle = isDark
+        strokeCtx.strokeStyle = isDarkRef.current
           ? `rgba(239,234,217,${0.08 + 0.04 * yDist})`
           : `rgba(0, 0, 0, ${0.065 + 0.035 * yDist})`;
 
@@ -197,7 +208,7 @@ export function HeroCubesCanvas() {
 
     const render = (dt = 0) => {
       if (width <= 0 || height <= 0) return;
-      if (!isDark) {
+      if (!isDarkRef.current) {
         // Paint Light Mode studio radial background directly onto the canvas so
         // semi-transparent cube faces never composite over a stale dark backdrop.
         ctx.save();
@@ -248,7 +259,7 @@ export function HeroCubesCanvas() {
         bucketY[b][pos] = y;
       }
 
-      const fills = isDark ? DARK_FILLS : LIGHT_FILLS;
+      const fills = isDarkRef.current ? DARK_FILLS : LIGHT_FILLS;
 
       // Batch fill calls per quantized k bucket and face
       for (let b = 0; b < BUCKETS; b++) {
@@ -279,17 +290,25 @@ export function HeroCubesCanvas() {
       ctx.drawImage(strokeCanvas, 0, 0, width, height);
     };
 
-    const updateColors = () => {
-      isDark = document.documentElement.classList.contains("dark");
+    syncThemeRef.current = () => {
       rebuildStrokeCanvas();
       render(0);
     };
 
-    const observer = new MutationObserver(updateColors);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class"],
-    });
+    let observer: MutationObserver | null = null;
+    if (isDarkPropRef.current === undefined) {
+      const updateColors = () => {
+        isDarkRef.current = document.documentElement.classList.contains("dark");
+        rebuildStrokeCanvas();
+        render(0);
+      };
+
+      observer = new MutationObserver(updateColors);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
 
     const handleResize = () => {
       resize();
@@ -361,15 +380,23 @@ export function HeroCubesCanvas() {
     intersectionObserver.observe(canvas);
 
     return () => {
+      syncThemeRef.current = null;
       stopLoop();
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("scroll", updateCanvasRect);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      observer.disconnect();
+      observer?.disconnect();
       intersectionObserver.disconnect();
     };
   }, []);
+
+  useEffect(() => {
+    isDarkPropRef.current = isDarkProp;
+    if (isDarkProp === undefined) return;
+    isDarkRef.current = isDarkProp;
+    syncThemeRef.current?.();
+  }, [isDarkProp]);
 
   return (
     <>

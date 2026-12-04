@@ -44,7 +44,7 @@ export function EmberAurora() {
       />
 
       {/* 3D Isometric Cube Tessellation Canvas (Universal: Light & Dark Mode) */}
-      <HeroCubesCanvas />
+      <HeroCubesCanvas isDark={isDark} />
 
       {/* Dark Mode ONLY: Ambient Drifting Ember Glows */}
       <div

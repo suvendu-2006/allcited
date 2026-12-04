@@ -176,6 +176,23 @@ export function Chat({
     return originalMsg || stage;
   };
 
+  const getOptionalAuthToken = async (): Promise<string | null> => {
+    if (!isSignedIn) return null;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        getToken().catch(() => null),
+        new Promise<null>((resolve) => {
+          timeoutId = setTimeout(() => resolve(null), 3000);
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+    }
+  };
+
   const handleSend = async (queryText: string) => {
     if (!sessionId && !isShelfMode) {
       setDocPromptWarning("Drop or select a document first.");
@@ -324,7 +341,7 @@ export function Chat({
     }
 
     try {
-      const authToken = await getToken().catch(() => null);
+      const authToken = await getOptionalAuthToken();
       await streamQuery({
         apiUrl: effectiveApiUrl,
         sessionId,
