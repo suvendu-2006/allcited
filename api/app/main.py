@@ -757,9 +757,7 @@ def _get_ingest_semaphore() -> asyncio.Semaphore:
 def _cleanup_ingest_jobs_locked(now: float) -> None:
     """Evict expired or excess ingest jobs; caller must hold _ingest_jobs_lock."""
     expired_ids = [
-        jid
-        for jid, j in _ingest_jobs.items()
-        if (now - j["created_at"]) > _INGEST_JOB_TTL_SECONDS
+        jid for jid, j in _ingest_jobs.items() if (now - j["created_at"]) > _INGEST_JOB_TTL_SECONDS
     ]
     for jid in expired_ids:
         del _ingest_jobs[jid]

@@ -177,10 +177,7 @@ def run_ocr_on_png_bytes(
         except Exception as e2:
             logger.error("Tesseract OCR fallback to 'eng' failed on page %d: %s", pno, e2)
             # EasyOCR fallback only if Tesseract raises and easyocr is configured or installed
-            if (
-                resolved_provider == "easyocr"
-                or importlib.util.find_spec("easyocr") is not None
-            ):
+            if resolved_provider == "easyocr" or importlib.util.find_spec("easyocr") is not None:
                 try:
                     text = _run_easyocr(pil_img, pno, resolved_langs)
                     logger.info("EasyOCR fallback succeeded on page %d", pno)

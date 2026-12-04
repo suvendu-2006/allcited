@@ -58,9 +58,7 @@ def _append_ocr_blocks(
 ) -> List[str]:
     """Parse OCR text paragraphs for a single page and append blocks while updating section_path."""
     for raw_para in ocr_text.split("\n\n"):
-        clean_para = "".join(
-            ch for ch in raw_para if ch == "\n" or ch == "\t" or ch >= " "
-        ).strip()
+        clean_para = "".join(ch for ch in raw_para if ch == "\n" or ch == "\t" or ch >= " ").strip()
         if not clean_para:
             continue
         lines = [line_str.strip() for line_str in clean_para.splitlines() if line_str.strip()]
@@ -156,9 +154,7 @@ def _append_digital_blocks(
 
         full_block_text = "\n".join(block_text_parts).strip()
         # Clean garbage/control characters while preserving regular newlines
-        clean_text = "".join(
-            ch for ch in full_block_text if ch == "\n" or ch == "\t" or ch >= " "
-        )
+        clean_text = "".join(ch for ch in full_block_text if ch == "\n" or ch == "\t" or ch >= " ")
         if not clean_text:
             continue
 
