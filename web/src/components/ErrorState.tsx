@@ -42,10 +42,7 @@ export function ErrorState({
           setCopied(true);
           setTimeout(() => setCopied(false), 2000);
         })
-        .catch(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 2000);
-        });
+        .catch(() => {});
     }
   };
 
@@ -60,6 +57,14 @@ export function ErrorState({
           <p className="text-sm font-medium text-ink-primary leading-relaxed">
             {displayMessage}
           </p>
+          {isPlanLimit &&
+            message &&
+            message !== displayMessage &&
+            !/^HTTP\s+\d+$/i.test(message.trim()) && (
+              <p className="text-xs text-gray-warm leading-relaxed">
+                {message}
+              </p>
+            )}
 
           {/* Action buttons depending on error type */}
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -71,7 +76,7 @@ export function ErrorState({
                 className="gap-1.5 text-xs h-7"
               >
                 <RefreshCw className="w-3 h-3" />
-                <span>Try again</span>
+                <span>{isPlanLimit ? "Try again in Standard mode" : "Try again"}</span>
               </Button>
             )}
 

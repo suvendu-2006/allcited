@@ -3,7 +3,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useUser } from "@clerk/nextjs";
-import { Citation, PipelineStage, streamQuery } from "@/lib/sse";
+import { Citation, PipelineStage, StreamQueryError, streamQuery } from "@/lib/sse";
 import { ChatMessage, Message } from "./Message";
 import { Composer } from "./Composer";
 import { Upload } from "./Upload";
@@ -45,6 +45,62 @@ const SEARCHING_VARIANTS = [
   "hunting for citations…",
 ];
 
+function classifyStreamErrorCode(
+  rawCode?: string,
+  message?: string,
+  httpStatus?: number,
+  isCustomOrPro?: boolean
+): string {
+  if (rawCode === "rate_limit_exceeded") {
+    return !isCustomOrPro ? "free_tier_busy" : "generic";
+  }
+  if (rawCode === "session_not_found") {
+    return "session_expired";
+  }
+  if (rawCode && rawCode !== "generic") {
+    return rawCode;
+  }
+  if (httpStatus === 402) {
+    return "plan_limit_reached";
+  }
+  if (httpStatus === 429 && !isCustomOrPro) {
+    return "free_tier_busy";
+  }
+  if (httpStatus === 404 && !isCustomOrPro) {
+    return "session_expired";
+  }
+
+  const errStr = (message || "").toLowerCase();
+  if (
+    !isCustomOrPro &&
+    (errStr.includes("swamped") ||
+      errStr.includes("rate limit") ||
+      errStr.includes("http 429") ||
+      errStr.includes("status 429"))
+  ) {
+    return "free_tier_busy";
+  }
+  if (
+    !isCustomOrPro &&
+    (errStr.includes("session expired") ||
+      errStr.includes("session not found") ||
+      errStr.includes("http 404") ||
+      errStr.includes("status 404"))
+  ) {
+    return "session_expired";
+  }
+  if (
+    errStr.includes("pro feature") ||
+    errStr.includes("precision mode") ||
+    errStr.includes("plan_limit") ||
+    errStr.includes("http 402") ||
+    errStr.includes("status 402")
+  ) {
+    return "plan_limit_reached";
+  }
+  return rawCode || "generic";
+}
+
 export function Chat({
   apiUrl,
   sessionId,
@@ -64,8 +120,8 @@ export function Chat({
 }: ChatProps) {
   const router = useRouter();
   const effectiveApiUrl = apiUrl || getApiUrl();
-  const { getToken, isSignedIn } = useAuth();
-  const { user } = useUser();
+  const { getToken, isSignedIn, isLoaded: isAuthLoaded } = useAuth();
+  const { user, isLoaded: isUserLoaded } = useUser();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isPrecisionMode, setIsPrecisionMode] = useState(false);
@@ -78,40 +134,75 @@ export function Chat({
   } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const isGeneratingRef = useRef(false);
+  const msgSeqRef = useRef(0);
+  const activeAssistantIdRef = useRef<string | null>(null);
+  const getTokenRef = useRef(getToken);
+  getTokenRef.current = getToken;
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const messagesViewportRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const searchVariantIdx = useRef(0);
   const shouldReduceMotion = useReducedMotion();
 
-  // Pro status detection (via prop, Clerk metadata, or Stripe subscription endpoint)
+  // Pro status detection (via prop, Clerk publicMetadata, or Stripe subscription endpoint)
   useEffect(() => {
     if (isPro) {
       setIsProUser(true);
       return;
     }
-    const metaPlan = (user?.publicMetadata?.plan as string) || (user?.unsafeMetadata?.plan as string);
+    if (!isAuthLoaded) return;
+    if (!isSignedIn) {
+      setIsProUser(false);
+      return;
+    }
+    if (!isUserLoaded) return;
+
+    const metaPlan = user?.publicMetadata?.plan as string | undefined;
     if (metaPlan === "pro") {
       setIsProUser(true);
       return;
     }
-    if (isSignedIn) {
-      getToken()
-        .then((token) => {
-          if (!token) return;
-          return fetch(`${effectiveApiUrl}/v1/stripe/subscription`, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-        })
-        .then((res) => (res && res.ok ? res.json() : null))
-        .then((data) => {
-          if (data?.plan === "pro") {
-            setIsProUser(true);
-          }
-        })
-        .catch(() => {});
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    getTokenRef
+      .current()
+      .then((token) => {
+        if (cancelled) return null;
+        if (!token) {
+          setIsProUser(false);
+          return null;
+        }
+        return fetch(`${effectiveApiUrl}/v1/stripe/subscription`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+      })
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        setIsProUser(data?.plan === "pro");
+      })
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted) {
+          setIsProUser(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isPro, user, isSignedIn, isAuthLoaded, isUserLoaded, effectiveApiUrl]);
+
+  // Auto-disable Precision Mode if Pro/BYOK access is no longer active
+  useEffect(() => {
+    if (!isProUser && !byokKey && isPrecisionMode) {
+      setIsPrecisionMode(false);
     }
-  }, [isPro, user, isSignedIn, getToken, effectiveApiUrl]);
+  }, [isProUser, byokKey, isPrecisionMode]);
 
   // Rate Limiter: Free tier is limited to 10 queries / hour (BYOK and paying Pro users are exempt)
   const isRateLimitExempt = Boolean(byokKey || preferredProvider === "ollama" || isProUser);
@@ -181,7 +272,7 @@ export function Chat({
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        getToken().catch(() => null),
+        getTokenRef.current().catch(() => null),
         new Promise<null>((resolve) => {
           timeoutId = setTimeout(() => resolve(null), 3000);
         }),
@@ -193,15 +284,24 @@ export function Chat({
     }
   };
 
-  const handleSend = async (queryText: string) => {
+  const handleSend = async (
+    overrideQuery?: string,
+    options?: { forceStandardMode?: boolean; isRetry?: boolean }
+  ) => {
+    const forceStandardMode = Boolean(options?.forceStandardMode);
+    const isRetry = Boolean(options?.isRetry);
+    const queryText = overrideQuery ?? "";
+    if (!queryText.trim()) return;
+    if (isGeneratingRef.current) return;
     if (!sessionId && !isShelfMode) {
       setDocPromptWarning("Drop or select a document first.");
       return;
     }
     setDocPromptWarning(null);
 
-    // Check rate limit for free tier (exempt for BYOK, local Ollama, and Pro subscribers)
-    if (!isRateLimitExempt) {
+    // Check rate limit for free tier (exempt for BYOK, local Ollama, and Pro subscribers).
+    // Allow explicit retries (e.g., retrying a 402 Precision rejection in Standard mode) even after query #10.
+    if (!isRateLimitExempt && !isRetry) {
       const current = checkRateLimit(false);
       if (current.isRateLimited) {
         setRateLimitState(current);
@@ -212,23 +312,17 @@ export function Chat({
     setStreamError(null);
     searchVariantIdx.current = (searchVariantIdx.current + 1) % SEARCHING_VARIANTS.length;
 
-    // Record question in free tier history if not exempt
-    if (!isRateLimitExempt) {
+    // Record question in free tier history if not exempt and not a retry
+    if (!isRateLimitExempt && !isRetry) {
       const updated = recordFreeQuery(false);
       setRateLimitState(updated);
     }
 
-    const userMessageId = `user_${Date.now()}`;
-    const assistantMessageId = `asst_${Date.now()}`;
+    const userMessageId = `msg_${Date.now()}_${++msgSeqRef.current}`;
+    const assistantMessageId = `msg_${Date.now()}_${++msgSeqRef.current}`;
+    activeAssistantIdRef.current = assistantMessageId;
 
-    // 1. Add user message
-    const userMsg: ChatMessage = {
-      id: userMessageId,
-      role: "user",
-      content: queryText,
-    };
-
-    // 2. Add assistant placeholder with human rotating stage text
+    // 2. Assistant placeholder with human rotating stage text
     const initialStageText = isShelfMode
       ? "searching across your shelf…"
       : SEARCHING_VARIANTS[searchVariantIdx.current % SEARCHING_VARIANTS.length];
@@ -240,19 +334,109 @@ export function Chat({
       stageMessage: initialStageText,
     };
 
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    if (isRetry) {
+      setMessages((prev) => {
+        const cleaned = [...prev];
+        while (cleaned.length > 0) {
+          const last = cleaned[cleaned.length - 1];
+          if (
+            last.role === "assistant" &&
+            (last.stage === "error" || !last.content.trim())
+          ) {
+            cleaned.pop();
+          } else {
+            break;
+          }
+        }
+        return [...cleaned, assistantMsg];
+      });
+    } else {
+      const userMsg: ChatMessage = {
+        id: userMessageId,
+        role: "user",
+        content: queryText,
+      };
+      setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    }
+
+    isGeneratingRef.current = true;
     setIsGenerating(true);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    const finalizeFailure = (errObj: unknown, fallbackMsg: string) => {
+      if (controller.signal.aborted) return;
+      const customErr = errObj as StreamQueryError | undefined;
+      const msg = customErr instanceof Error ? customErr.message : String(errObj);
+      const code = classifyStreamErrorCode(
+        customErr?.code,
+        msg,
+        customErr?.httpStatus,
+        isRateLimitExempt
+      );
+      if (code === "plan_limit_reached") {
+        setIsPrecisionMode(false);
+      }
+      setStreamError({
+        code,
+        message: msg || fallbackMsg,
+        requestId: customErr?.requestId || `req_${Math.random().toString(36).slice(2, 10)}`,
+      });
+      setMessages((prev) =>
+        prev
+          .filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
+          .map((m) =>
+            m.id === assistantMessageId
+              ? { ...m, stage: "error", stageMessage: undefined }
+              : m
+          )
+      );
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        activeAssistantIdRef.current = null;
+        isGeneratingRef.current = false;
+        setIsGenerating(false);
+      }
+    };
+
+    const finalizeAssistantStageAndClearActive = () => {
+      setMessages((prev) =>
+        prev
+          .filter(
+            (m) =>
+              m.id !== assistantMessageId ||
+              m.content.trim().length > 0 ||
+              m.stage === "done" ||
+              m.stage === "error" ||
+              m.stage === "idle"
+          )
+          .map((m) =>
+            m.id === assistantMessageId &&
+            m.stage !== "done" &&
+            m.stage !== "error" &&
+            m.stage !== "idle"
+              ? {
+                  ...m,
+                  stage: controller.signal.aborted ? "idle" : "error",
+                  stageMessage: undefined,
+                }
+              : m
+          )
+      );
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        activeAssistantIdRef.current = null;
+        isGeneratingRef.current = false;
+        setIsGenerating(false);
+      }
+    };
+
     // 3. Handle Shelf Query mode (POST /v1/library/query across all saved docs)
     if (isShelfMode) {
       try {
-        let authToken: string | null = null;
-        try {
-          authToken = await getToken();
-        } catch {}
+        let authToken = await getOptionalAuthToken();
+        if (controller.signal.aborted) return;
         if (!authToken && typeof window !== "undefined") {
           authToken = localStorage.getItem("allcited_auth_token");
         }
@@ -263,13 +447,8 @@ export function Chat({
             message: "Please sign in to search across your shelf documents.",
           });
           setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantMessageId
-                ? { ...msg, stage: "error", stageMessage: "Sign-in required" }
-                : msg
-            )
+            prev.filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
           );
-          setIsGenerating(false);
           return;
         }
 
@@ -292,8 +471,22 @@ export function Chat({
           const errMsg =
             errData?.detail?.error?.message ||
             errData?.error?.message ||
+            (typeof errData?.detail === "string" ? errData.detail : null) ||
             `Shelf query failed (${res.status})`;
-          throw new Error(errMsg);
+          const errCode =
+            errData?.detail?.error?.code ||
+            errData?.error?.code ||
+            undefined;
+          const reqId =
+            errData?.detail?.error?.request_id ||
+            errData?.error?.request_id ||
+            res.headers.get("x-request-id") ||
+            undefined;
+          const err = new Error(errMsg) as StreamQueryError;
+          err.httpStatus = res.status;
+          if (errCode) err.code = errCode;
+          if (reqId) err.requestId = reqId;
+          throw err;
         }
 
         const data = await res.json();
@@ -314,39 +507,39 @@ export function Chat({
           )
         );
       } catch (err: unknown) {
-        if (err instanceof Error && err.name === "AbortError") return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setStreamError({
-          code: "shelf_query_error",
-          message: msg || "Failed to search shelf.",
-          requestId: `req_${Math.random().toString(36).slice(2, 10)}`,
-        });
-        setMessages((prev) =>
-          prev.map((msg) =>
-            msg.id === assistantMessageId
-              ? { ...msg, stage: "error", stageMessage: "Search failed" }
-              : msg
-          )
-        );
+        if (err instanceof Error && err.name === "AbortError") {
+          setMessages((prev) =>
+            prev
+              .filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
+              .map((m) =>
+                m.id === assistantMessageId
+                  ? { ...m, stage: "idle", stageMessage: undefined }
+                  : m
+              )
+          );
+          return;
+        }
+        finalizeFailure(err, "Failed to search shelf.");
       } finally {
-        setIsGenerating(false);
+        finalizeAssistantStageAndClearActive();
       }
       return;
     }
 
     if (!sessionId) {
       setDocPromptWarning("Drop or select a document first.");
-      setIsGenerating(false);
+      finalizeAssistantStageAndClearActive();
       return;
     }
 
     try {
       const authToken = await getOptionalAuthToken();
+      if (controller.signal.aborted) return;
       await streamQuery({
         apiUrl: effectiveApiUrl,
         sessionId,
         query: queryText,
-        mode: isPrecisionMode ? "precision" : undefined,
+        mode: !forceStandardMode && isPrecisionMode ? "precision" : undefined,
         authToken,
         byokKey,
         byokBaseUrl,
@@ -354,6 +547,18 @@ export function Chat({
         preferredProvider,
         signal: controller.signal,
         onStageChange: (stage: PipelineStage, message: string) => {
+          if (stage === "idle") {
+            setMessages((prev) =>
+              prev
+                .filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
+                .map((m) =>
+                  m.id === assistantMessageId
+                    ? { ...m, stage: "idle", stageMessage: undefined }
+                    : m
+                )
+            );
+            return;
+          }
           const humanStageText = getStageHumanCopy(stage, message);
           setMessages((prev) =>
             prev.map((msg) =>
@@ -382,6 +587,7 @@ export function Chat({
           );
         },
         onDone: (doneData) => {
+          if (controller.signal.aborted) return;
           setMessages((prev) =>
             prev.map((msg) =>
               msg.id === assistantMessageId
@@ -399,69 +605,36 @@ export function Chat({
                 : msg
             )
           );
-          setIsGenerating(false);
-        },
-        onError: (err: Error & { code?: string; requestId?: string }) => {
-          // Parse potential error codes
-          let code = err.code || "generic";
-          const errStr = (err.message || "").toLowerCase();
-          if (errStr.includes("swamped") || errStr.includes("rate limit") || errStr.includes("429")) {
-            code = "free_tier_busy";
-          } else if (errStr.includes("expired") || errStr.includes("404")) {
-            code = "session_expired";
-          } else if (
-            errStr.includes("pro feature") ||
-            errStr.includes("precision mode") ||
-            errStr.includes("plan_limit") ||
-            errStr.includes("402")
-          ) {
-            code = "plan_limit_reached";
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+            activeAssistantIdRef.current = null;
+            isGeneratingRef.current = false;
+            setIsGenerating(false);
           }
-
-          setStreamError({
-            code,
-            message: err.message,
-            requestId: err.requestId || `req_${Math.random().toString(36).slice(2, 10)}`,
-          });
-
-          // Remove the empty assistant placeholder if failed early
-          setMessages((prev) =>
-            prev.filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
-          );
-          setIsGenerating(false);
+        },
+        onError: (err: StreamQueryError) => {
+          finalizeFailure(err, "Failed to complete question stream");
         },
       });
     } catch (err: unknown) {
-      const customErr = err as (Error & { code?: string; requestId?: string }) | undefined;
-      const msg = customErr instanceof Error ? customErr.message : String(err);
-      let code = customErr?.code || "generic";
-      const errStr = msg.toLowerCase();
-      if (errStr.includes("swamped") || errStr.includes("rate limit") || errStr.includes("429")) {
-        code = "free_tier_busy";
-      } else if (errStr.includes("expired") || errStr.includes("404")) {
-        code = "session_expired";
-      } else if (
-        errStr.includes("pro feature") ||
-        errStr.includes("precision mode") ||
-        errStr.includes("plan_limit") ||
-        errStr.includes("402")
-      ) {
-        code = "plan_limit_reached";
-      }
-      setStreamError({
-        code,
-        message: msg || "Failed to start question stream",
-        requestId: customErr?.requestId || `req_${Math.random().toString(36).slice(2, 10)}`,
-      });
-      setMessages((prev) =>
-        prev.filter((m) => m.id !== assistantMessageId || m.content.trim().length > 0)
-      );
-      setIsGenerating(false);
+      finalizeFailure(err, "Failed to start question stream");
+    } finally {
+      finalizeAssistantStageAndClearActive();
     }
   };
 
   const handleTogglePrecision = (enabled: boolean) => {
+    if (enabled && !isProUser && !byokKey) {
+      setIsPrecisionMode(false);
+      setDocPromptWarning(
+        "Precision Mode requires Pro or your own API key in Settings — Standard mode is ready to use."
+      );
+      return;
+    }
     setStreamError(null);
+    if (enabled) {
+      setDocPromptWarning(null);
+    }
     setIsPrecisionMode(enabled);
   };
 
@@ -470,6 +643,18 @@ export function Chat({
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    const activeId = activeAssistantIdRef.current;
+    if (activeId) {
+      setMessages((prev) =>
+        prev
+          .filter((m) => m.id !== activeId || m.content.trim().length > 0)
+          .map((m) =>
+            m.id === activeId ? { ...m, stage: "idle", stageMessage: undefined } : m
+          )
+      );
+      activeAssistantIdRef.current = null;
+    }
+    isGeneratingRef.current = false;
     setIsGenerating(false);
   };
 
@@ -535,7 +720,12 @@ export function Chat({
                   requestId={streamError.requestId}
                   onRetry={() => {
                     const lastUser = [...messages].reverse().find((m) => m.role === "user");
-                    if (lastUser) handleSend(lastUser.content);
+                    if (lastUser) {
+                      handleSend(lastUser.content, {
+                        forceStandardMode: streamError.code === "plan_limit_reached",
+                        isRetry: true,
+                      });
+                    }
                   }}
                   onOpenSettings={onOpenSettings}
                   onOpenUpgrade={() => {
@@ -579,11 +769,11 @@ export function Chat({
             />
           )}
           <Composer
-            onSend={handleSend}
+            onSend={(q) => handleSend(q)}
             onAbort={handleAbort}
             isGenerating={isGenerating}
             isPrecisionMode={isPrecisionMode}
-            onTogglePrecision={handleTogglePrecision}
+            onTogglePrecision={isShelfMode ? undefined : handleTogglePrecision}
             isPro={isProUser || Boolean(byokKey)}
             disabled={(!sessionId && !isShelfMode) || (!isRateLimitExempt && rateLimitState.isRateLimited)}
             placeholder={

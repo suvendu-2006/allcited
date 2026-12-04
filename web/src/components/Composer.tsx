@@ -96,6 +96,8 @@ export function Composer({
           {onTogglePrecision && (
             <motion.button
               type="button"
+              disabled={disabled || isGenerating}
+              aria-pressed={isPrecisionMode}
               onClick={() => onTogglePrecision(!isPrecisionMode)}
               aria-label="Toggle Precision Mode"
               title={
@@ -103,12 +105,12 @@ export function Composer({
                   ? "Precision Mode ON: deep neural re-ranking across candidate passages"
                   : isPro
                   ? "Precision Mode: deep neural re-ranking (Pro enabled)"
-                  : "Precision Mode: deep neural re-ranking"
+                  : "Precision Mode (Pro or BYOK): deep neural re-ranking across candidate passages"
               }
               whileHover={{ scale: shouldReduceMotion ? 1 : 1.04 }}
               whileTap={{ scale: shouldReduceMotion ? 1 : 0.95 }}
               transition={{ type: "spring", stiffness: 420, damping: 32 }}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono transition-colors duration-120 cursor-pointer ${
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono transition-colors duration-120 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 isPrecisionMode
                   ? "bg-accent-primary/15 text-accent-primary border border-accent-primary/40 font-medium shadow-xs"
                   : "text-gray-warm hover:text-ink-primary border border-transparent hover:border-border"
@@ -116,6 +118,11 @@ export function Composer({
             >
               <Sparkles className="w-3 h-3 text-accent-primary" />
               <span>Precision</span>
+              {!isPro && (
+                <span className="text-[9px] uppercase tracking-wider px-1 rounded bg-bg-sunken text-ink-ghost">
+                  PRO
+                </span>
+              )}
               {isPrecisionMode && <span className="text-[9px] font-bold">ON</span>}
             </motion.button>
           )}
